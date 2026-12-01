@@ -1,4 +1,4 @@
-# 与本机 llm 环境已验证的组合一致。
+# 历史环境版本记录；新路线的依赖待基座与训练方式确定后复核。
 --extra-index-url https://download.pytorch.org/whl/cu124
 torch==2.5.1+cu124
 transformers==5.2.0
