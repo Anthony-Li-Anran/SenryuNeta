@@ -9,16 +9,18 @@ conda activate llm
 python -m pip install -r requirements-data.txt
 python -m unittest discover -s tests -v
 python fetch_corpus.py --tokens 80000000 --output Data/raw/mixed
-python prepare_corpus.py --input Data/raw/mixed --output Data/processed/mixed --tokens 80000000
+python knowledge_eval.py prepare --source artifacts/cmmlu-source --output Data/processed/knowledge
+python prepare_corpus.py --input Data/raw/mixed --output Data/processed/mixed --tokens 80000000 --exclude Data/processed/knowledge/exclude.jsonl
 ```
 
 候选池不够时会报错；明确增加候选池，不自动重复小数据或改变比例。数据集版本解析为 commit SHA，分散分片与行组采样；所有实际依赖版本由 `python -m pip freeze` 留在实验记录中。
 
-检查 `audit_*.json`、来源分布、去重比例、样本质量和实际 token 数。确认使用的验证/测试范围及未覆盖的污染风险后，在处理目录写 `review.json`，记录 `ready: true`、`manifest_sha256` 和 `notes`。这个标记是数据审查记录，不能未经审查伪造。启动器会检查它与数据版本一致。
+CMMLU 官方源文件先克隆到 `artifacts/cmmlu-source`，固定版本见 [评测协议](EVALUATION_PROTOCOL.md)；已准备好的题目不重复生成。检查 `audit_*.json`、来源分布、去重比例、样本质量和实际 token 数。确认评测范围及未覆盖的污染风险后，在处理目录写 `review.json`，记录 `ready: true`、`manifest_sha256`、`notes` 及 `evaluation_files`。后者按相对 `evaluation/` 的文件名记录基线验证结果和知识协议文件的 SHA-256。不能未经审查伪造标记。
 
 准备文件不进 Git：
 
 - `Data/processed/mixed/`：train.npy、validation/test 文件、manifest.json、review.json。
+- 同目录的 `evaluation/`：baseline_validation.json，以及 `knowledge/` 下的 protocol.json、diagnostic.json、final.json；同时保留本机基线知识结果和固定续写。
 - `artifacts/tokenizer/`：两份分词器文件。
 - `artifacts/pretrain50k/checkpoint.pt`：已有检查点约 2.1 GB；原 AutoDL 数据盘上可能仍有 `runs/pretrain50k/checkpoint.pt`，先核对哈希再复用。
 
@@ -47,7 +49,7 @@ python run_cloud.py \
   --hours 4.0 --tokens 80000000
 ```
 
-启动器限时调优、训练、保存，最后预留 15 分钟。`--hours 4.0` 仅为示例，不能在已经用掉大量准备时间后仍照抄。后台运行用平台终端或 tmux 保持会话，同时记录完整输出；不要重复启动同一实验。
+启动器限时调优、训练、保存，另外预留 10 分钟评测与最后 15 分钟备份停机。固定 best 后自动运行验证对比、旧/新模型独立文本测试、知识诊断/最终测试和固定续写；所有命令共享截止时间。`--hours 4.0` 仅为示例，不能在已经用掉大量准备时间后仍照抄。后台运行用平台终端或 tmux 保持会话，同时记录完整输出；不要重复启动同一实验。
 
 中断后的严格恢复直接使用 `train_stage.py --resume ...`，同一数据、batch、学习率调度等必须一致，并传入剩余绝对截止时间。换数据阶段使用 `--init-from`；不要用恢复选项绕过一致性检查。
 
@@ -62,7 +64,7 @@ python evaluate_checkpoint.py --checkpoint /path/to/new/best.pt --data-dir /path
 
 `--split test` 仅用于最终验收；bootstrap 以文档为单位。新旧模型必须使用同一 manifest；负的 NLL 差值表示改善。该评估不代替中文知识基准。
 
-可用 `--export-hf artifacts/exported` 导出模型供 LM Evaluation Harness 使用，并从本地同版本 tokenizer 目录拷入 tokenizer.json、tokenizer_config.json。基准依赖、固定题目和协议尚需另行冻结，未运行前不得声称已通过知识能力验收。
+可用 `--export-hf artifacts/exported` 导出模型供 LM Evaluation Harness 使用，并从本地同版本 tokenizer 目录拷入 tokenizer.json、tokenizer_config.json。本轮轻量知识评分见 `knowledge_eval.py` 及固定评测协议，不等同于完整榜单评测。正式训练前只运行 diagnostic，final 留到选定 best 后。
 
 ## 代码对应知识点
 

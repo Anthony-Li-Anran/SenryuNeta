@@ -7,13 +7,31 @@ import tempfile
 import unittest
 import numpy as np
 import torch
-from training_utils import sha256,write_json,lr_ratio
+from training_utils import sha256,write_json,lr_ratio,evaluate
 from prepare_corpus import clean,fingerprint,heldout_blocks
 
 ROOT=Path(__file__).resolve().parents[1]
 
 
 class PretrainingTests(unittest.TestCase):
+    def test_heldout_padding_and_loss_weighting(self):
+        from transformers import Qwen3Config,Qwen3ForCausalLM
+        class Tokenizer:
+            eos_token_id=2
+            pad_token_id=0
+            def encode(self,text,add_special_tokens=False):return list(range(3,3+len(text)))
+        data,targets=heldout_blocks([('long','abcdef'),('short','xy')],Tokenizer(),4,100)
+        self.assertEqual(targets,8)
+        self.assertEqual(data['groups'],['long','long','short'])
+        self.assertEqual(int((data['labels'][:,1:]!=-100).sum()),8)
+        torch.set_num_threads(1)
+        model=Qwen3ForCausalLM(Qwen3Config(vocab_size=16,hidden_size=16,intermediate_size=32,
+            num_hidden_layers=1,num_attention_heads=2,num_key_value_heads=1,head_dim=8,attention_dropout=0.))
+        one=evaluate(model,data,torch.device('cpu'),batch_size=1)
+        all_rows=evaluate(model,data,torch.device('cpu'),batch_size=3)
+        self.assertEqual(one['targets'],8)
+        self.assertAlmostEqual(one['loss'],all_rows['loss'],places=5)
+
     def test_clean_and_schedule(self):
         text,reason=clean(['今天 我们 一起 下班 去 公园 散步 然后 聊天 吃饭','I like coffee'])
         self.assertIsNone(reason)

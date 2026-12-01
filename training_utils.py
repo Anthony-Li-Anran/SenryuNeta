@@ -39,10 +39,13 @@ def evaluate(model, data, device, batch_size=1, max_blocks=None):
     total, targets = 0., 0
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
-        ids, lab = ids_all[start:end].to(device), labels[start:end].to(device)
-        count = int((lab[:, 1:] != -100).sum())
+        lab_cpu = labels[start:end]
+        count = int((lab_cpu[:, 1:] != -100).sum())
         if not count:
             continue
+        # Right padding has no causal effect on earlier tokens; trim it before GPU work.
+        width = int((lab_cpu != -100).nonzero()[:, 1].max()) + 1
+        ids, lab = ids_all[start:end, :width].to(device), lab_cpu[:, :width].to(device)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=device.type == 'cuda'):
             loss = model(input_ids=ids, labels=lab).loss
         if not torch.isfinite(loss):

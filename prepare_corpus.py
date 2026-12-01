@@ -1,11 +1,13 @@
 """清洗候选池、跨来源去重、独立划分、按 token 配额打包。不会启动训练。"""
 import argparse
+from array import array
 from collections import Counter
 import hashlib
 import json
 import math
 import random
 import re
+import time
 import unicodedata
 from pathlib import Path
 import numpy as np
@@ -28,9 +30,15 @@ def clean(value):
     if len(text)<20:return '', 'short'
     if len(text)>30000:return '', 'oversized'
     if re.search(r'招商加盟|咨询热线|订购热线|加微信.{0,8}购买|联系电话.{0,6}\d{5}',text):return '', 'advertising'
-    if len(re.findall(r'如图|下图|见图|扫描二维码',text))>=2:return '', 'missing_image'
+    if re.search(r'特惠价|限时抢购|赠完即止|订购\s*\d+|原价.{0,30}(?:现价|现仅|现售|优惠价)',text):return '', 'sales_promotion'
+    if re.search(r'国彩盘口|竞彩推荐|天天红单|稳赚不赔|包赢包赚',text):return '', 'betting_promotion'
+    if len(re.findall(r'如[图表]|下[图表]|见[图表]|图中|表中|扫描二维码',text))>=2:return '', 'missing_image'
+    navigation={'产品检索','客户支持','联系我们','公司简介','产品购买','售后支持','了解更多','企业文化','管理层信息','全球销售网点','Cookies政策','知悉并继续','商标商号许可'}
+    if sum(line in navigation for line in lines)>=5:return '', 'navigation_boilerplate'
     if re.search(r'(.)\1{15,}',text):return '', 'repetition'
     if len(lines)>5 and len(set(lines))/len(lines)<.6:return '', 'duplicate_lines'
+    sentences=[s.strip() for s in re.split(r'[。！？!?]+',text) if len(s.strip())>=10]
+    if len(sentences)>=8 and len(set(sentences))/len(sentences)<.6:return '', 'duplicate_sentences'
     if len(re.findall(r'[\u3400-\u9fff]',text))/len(text)<.3:return '', 'language'
     return text,None
 
@@ -73,22 +81,32 @@ def main():
     p.add_argument('--holdout-tokens',type=int,default=100_000)
     p.add_argument('--near-threshold',type=float,default=.85)
     p.add_argument('--exclude',type=Path,help='JSONL with text fields for known evaluation contamination exclusion')
+    p.add_argument('--wait-for-sources',type=float,default=0,help='Maximum seconds to wait for remaining source manifests while processing completed sources')
     a=p.parse_args()
     weights=[float(x) for x in a.weights.split(',')]
     if len(weights)!=3 or min(weights)<0 or not math.isclose(sum(weights),1.) or not 2<=a.sequence_length<=1024 or a.tokens<a.sequence_length or a.holdout_tokens<1 or not 0<a.near_threshold<1:p.error('Invalid preparation settings')
     a.output.mkdir(parents=True,exist_ok=True)
     if any(a.output.iterdir()):p.error('Output must be empty')
-    source_manifest=json.loads((a.input/'fetch_manifest.json').read_text(encoding='utf-8'))
+    wait_deadline=time.monotonic()+a.wait_for_sources
+    def read_sources():
+        path=a.input/'fetch_manifest.json'
+        if not path.exists() and a.wait_for_sources>0:path=a.input/'fetch_manifest.partial.json'
+        return json.loads(path.read_text(encoding='utf-8'))
+    source_manifest=read_sources()
     tokenizer=AutoTokenizer.from_pretrained(a.tokenizer,local_files_only=True)
     if tokenizer.eos_token_id!=151643:raise ValueError('Unexpected tokenizer')
     for name,digest in source_manifest['tokenizer_files'].items():
         if sha256(a.tokenizer/name)!=digest:raise ValueError('Tokenizer differs from fetched candidate pool')
     exact=set()
     lsh=MinHashLSH(threshold=a.near_threshold,num_perm=64)
+    exclusion_phrases=[]
     if a.exclude:
         for line in a.exclude.read_text(encoding='utf-8').splitlines():
             text=json.loads(line)['text'];key=fingerprint(text)
             if key not in exact:lsh.insert(key,minhash(text));exact.add(key)
+            normalized=re.sub(r'\s+','',text)
+            if len(normalized)>=20:exclusion_phrases.append(re.escape(normalized))
+    exclusion_pattern=re.compile('|'.join(sorted(set(exclusion_phrases)))) if exclusion_phrases else None
     pools={}
     audits={}
     validation={}
@@ -96,10 +114,16 @@ def main():
     quotas=np.floor(np.array(weights)*(a.tokens//a.sequence_length)).astype(int)
     quotas[int(np.argmax(weights))]+=a.tokens//a.sequence_length-int(quotas.sum())
     for index,name in enumerate(names):
-        spec=next(s for s in source_manifest['sources'] if s['name']==name)
+        while True:
+            source_manifest=read_sources()
+            spec=next((s for s in source_manifest['sources'] if s['name']==name),None)
+            if spec is not None:break
+            if time.monotonic()>=wait_deadline:raise TimeoutError(f'Source {name} is not complete')
+            print(f'Waiting for completed source: {name}',flush=True)
+            time.sleep(30)
         path=a.input/(name+'.jsonl')
         if sha256(path)!=spec['sha256']:raise ValueError('Raw file checksum mismatch')
-        train_tokens=[];dev=[];test=[]
+        train_tokens=array('I');dev=[];test=[]
         counts=Counter();examples={'retained':[],'removed':[]}
         audit_rng=random.Random(42+index)
         audit_seen=Counter()
@@ -112,6 +136,10 @@ def main():
             raw=json.loads(line)
             text,reason=clean(raw['text'])
             counts['read']+=1
+            if counts['read']%5000==0:
+                print(json.dumps({'source':name,'read':counts['read'],'retained':counts['retained'],'training_tokens':len(train_tokens)}),flush=True)
+            if not reason and exclusion_pattern and exclusion_pattern.search(re.sub(r'\s+','',text)):
+                reason='evaluation_overlap'
             if not reason:
                 key=fingerprint(text)
                 m=minhash(text)
@@ -135,7 +163,7 @@ def main():
         if n<quotas[index]:raise ValueError(f'{name}: only {n} clean blocks, need {quotas[index]}; fetch more, do not repeat silently')
         pool=np.array(train_tokens[:n*a.sequence_length],dtype=np.uint32).reshape(n,a.sequence_length)
         np.random.default_rng(42+index).shuffle(pool)
-        pools[name]=pool[:quotas[index]]
+        pools[name]=pool[:quotas[index]].copy()
         counts['available_training_tokens']=len(train_tokens)
         counts['selected_training_tokens']=int(quotas[index]*a.sequence_length)
         counts['validation_documents']=len(dev);counts['test_documents']=len(test)
@@ -151,6 +179,7 @@ def main():
     np.random.default_rng(42).shuffle(mixed)
     np.save(a.output/'train.npy',mixed)
     files={p.name:sha256(p) for p in a.output.iterdir() if p.suffix in ['.npy','.pt']}
+    source_manifest=json.loads((a.input/'fetch_manifest.json').read_text(encoding='utf-8'))
     manifest={'schema':1,'sequence_length':a.sequence_length,'weights':dict(zip(names,weights)),
         'seed':42,'input_tokens':int(mixed.size),'validation':validation,'files':files,
         'sources':source_manifest,'audits':audits,'near_duplicate_threshold':a.near_threshold,

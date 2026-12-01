@@ -71,5 +71,6 @@ python train.py --data-dir Data/processed/pretrain4096 --output runs/pretrain_10
 在 Conda `llm` 环境中运行 `python model.py`，可创建随机初始化模型并查看参数量。模型配置位于 [configs/model.json](configs/model.json)，构建入口位于 [model.py](model.py)。
 
 - [模型架构](ARCHITECTURE.md)
+- [本轮评测协议与知识基线](EVALUATION_PROTOCOL.md)
 - [开发路线图](ROADMAP.md)
 - [数据资源目录](Data/Data_index.md)

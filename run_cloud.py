@@ -25,6 +25,16 @@ def main():
     approval=json.loads(review.read_text(encoding='utf-8'))
     if approval.get('manifest_sha256')!=sha256(a.data_dir/'manifest.json') or approval.get('ready') is not True:
         p.error('Review does not match the prepared corpus')
+    evaluation=a.data_dir/'evaluation'
+    required=['baseline_validation.json','knowledge/protocol.json','knowledge/diagnostic.json','knowledge/final.json']
+    hashes=approval.get('evaluation_files',{})
+    for name in required:
+        path=evaluation/name
+        if name not in hashes or not path.is_file() or sha256(path)!=hashes[name]:
+            p.error(f'Missing or changed frozen evaluation asset: {name}')
+    baseline=json.loads((evaluation/'baseline_validation.json').read_text(encoding='utf-8'))
+    if baseline.get('checkpoint_sha256')!=sha256(a.checkpoint) or baseline.get('manifest_sha256')!=approval['manifest_sha256']:
+        p.error('Baseline must match the exact starting checkpoint and corpus')
     a.output.mkdir(parents=True,exist_ok=True)
     if any(a.output.iterdir()):p.error('Cloud run output must be empty')
     started=time.time();deadline=started+a.hours*3600
@@ -49,9 +59,22 @@ def main():
             config=json.loads(tuning.read_text())['selected']
         run(['train_stage.py','--data-dir',str(a.data_dir),'--init-from',str(a.checkpoint),
             '--output',str(a.output/'training'),'--max-tokens',str(a.tokens),'--schedule-tokens',str(a.tokens),
-            '--max-hours','0','--deadline-unix',str(deadline-900),'--reserve-seconds','120',
+            '--max-hours','0','--deadline-unix',str(deadline-1500),'--reserve-seconds','120',
             '--batch-size',str(config['batch_size']),'--accumulation',str(config['accumulation']),
             '--gradient-checkpointing' if config['gradient_checkpointing'] else '--no-gradient-checkpointing'])
+        # Ten minutes reserved before the separate 15-minute backup/shutdown window.
+        best=a.output/'training/best.pt'
+        run(['evaluate_checkpoint.py','--checkpoint',str(best),'--data-dir',str(a.data_dir),
+            '--output',str(a.output/'final_validation.json'),'--compare',str(evaluation/'baseline_validation.json')])
+        run(['evaluate_checkpoint.py','--checkpoint',str(a.checkpoint),'--data-dir',str(a.data_dir),
+            '--split','test','--output',str(a.output/'baseline_test.json')])
+        run(['evaluate_checkpoint.py','--checkpoint',str(best),'--data-dir',str(a.data_dir),
+            '--split','test','--output',str(a.output/'final_test.json'),'--compare',str(a.output/'baseline_test.json')])
+        for split in ['diagnostic','final']:
+            run(['knowledge_eval.py','score','--checkpoint',str(best),'--protocol',str(evaluation/'knowledge'),
+                '--split',split,'--output',str(a.output/f'knowledge_{split}.json')])
+        run(['generate.py','--checkpoint',str(best),'--prompts-file','configs/eval_prompts.json',
+            '--max-new-tokens','64','--output',str(a.output/'generations.json')])
     finally:
         write_json(a.output/'session.json',{'started_unix':started,'deadline_unix':deadline,'elapsed_seconds':time.time()-started,
             'warning':'Stopping this process DOES NOT stop AutoDL billing. Back up and stop the instance in the console.'})
