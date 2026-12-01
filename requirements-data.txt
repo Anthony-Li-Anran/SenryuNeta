@@ -1,0 +1,3 @@
+-r requirements.txt
+pyarrow==24.0.0
+datasketch==1.10.0

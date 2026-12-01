@@ -1,0 +1,21 @@
+{
+  "model_type": "qwen3",
+  "vocab_size": 151936,
+  "hidden_size": 768,
+  "intermediate_size": 2432,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 8,
+  "num_key_value_heads": 4,
+  "head_dim": 96,
+  "hidden_act": "silu",
+  "max_position_embeddings": 1024,
+  "rope_theta": 1000000.0,
+  "rms_norm_eps": 0.000001,
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "tie_word_embeddings": true,
+  "bos_token_id": 151643,
+  "eos_token_id": 151643,
+  "pad_token_id": 151643,
+  "use_cache": false
+}

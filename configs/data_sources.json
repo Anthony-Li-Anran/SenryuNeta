@@ -1,0 +1,8 @@
+{
+  "seed": 42,
+  "sources": [
+    {"name": "web", "repo": "openbmb/Ultra-FineWeb", "revision": "main", "pattern": "data/ultrafineweb_zh/*.parquet", "field": "content", "weight": 0.7},
+    {"name": "rewrite", "repo": "openbmb/Ultra-FineWeb-L3", "revision": "main", "pattern": "data/ultrafineweb_zh_l3/multi_style/*.parquet", "field": "content", "weight": 0.2},
+    {"name": "dialogue", "repo": "silver/lccc", "revision": "refs/convert/parquet", "pattern": "base/train/*.parquet", "field": "dialog", "weight": 0.1}
+  ]
+}

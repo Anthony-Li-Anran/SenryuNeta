@@ -1,0 +1,15 @@
+__pycache__/
+artifacts/
+runs/
+Data/raw/
+Data/processed/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pt
+*.pth
+*.safetensors
+*.bin
+.pytest_cache/
