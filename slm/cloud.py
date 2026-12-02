@@ -69,7 +69,8 @@ def preflight(args):
         for split in ['train','domain_val','domain_test','general_val','general_test']:
             for row in rows(data/(split+'.jsonl')):
                 check_deadline(deadline)
-                expected=tokenizer.encode(row['text'],add_special_tokens=False)+[tokenizer.eos_token_id]
+                # Preparation tokenizes stripped text and preserves the original in the bundle.
+                expected=tokenizer.encode(row['text'].strip(),add_special_tokens=False)+[tokenizer.eos_token_id]
                 actual=row['ids']
                 if split=='train':correct=expected==actual
                 elif split.startswith('domain'):correct=expected[-len(actual):]==actual
