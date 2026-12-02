@@ -1,0 +1,141 @@
+"""Explicit cloud preparation commands; never launches training implicitly."""
+import argparse
+import time
+from pathlib import Path
+from .protocol import read_json,write_json,sha256,verify_manifest,check_deadline
+
+
+def start_window(args):
+    c=read_json(args.config);now=time.time()
+    p=Path(args.output);p.parent.mkdir(parents=True,exist_ok=True)
+    with p.open('x',encoding='utf-8') as f:
+        import json
+        json.dump({'started_at':now,'deadline':now+c['window_seconds'],
+                   'note':'Start at instance boot; process exit does not stop billing'},f)
+
+
+def download(args):
+    import subprocess
+    import sys
+    c=read_json(args.config);w=read_json(args.window)
+    check_deadline(w['started_at']+c['stage_seconds']-c['reserve_seconds'])
+    path=Path(args.output)
+    deadline=w['started_at']+c['stage_seconds']-c['reserve_seconds']
+    script=("import sys; from huggingface_hub import snapshot_download; "
+            "snapshot_download(sys.argv[1],revision=sys.argv[2],local_dir=sys.argv[3],"
+            "allow_patterns=['*.json','*.safetensors','*.txt','LICENSE'])")
+    subprocess.run([sys.executable,'-c',script,c['model'],c['revision'],str(path)],
+                   check=True,timeout=max(.1,deadline-time.time()))
+    write_json(path/'download_manifest.json',{'model':c['model'],'revision':c['revision'],
+        'files':{p.name:sha256(p) for p in path.iterdir() if p.is_file() and p.name!='download_manifest.json'}})
+    # Transfers are not GPU work; timeout does not imply the provider stopped billing.
+    check_deadline(w['started_at']+c['stage_seconds']-c['reserve_seconds'])
+
+
+def preflight(args):
+    import torch
+    from peft import PeftModel
+    from transformers import AutoTokenizer
+    from .engine import load_model,add_lora,optimize_group,packed_blocks,evaluate_documents,score_questions
+    from .train import rows
+    c=read_json(args.config);w=read_json(args.window);data=Path(args.data)
+    m=verify_manifest(data)
+    if m['config']!=c:raise ValueError('Config differs from data manifest')
+    download=read_json(Path(args.model)/'download_manifest.json')
+    if download['model']!=c['model'] or download['revision']!=c['revision']:
+        raise ValueError('Wrong base model/revision')
+    for name,digest in download['files'].items():
+        if sha256(Path(args.model)/name)!=digest:raise ValueError('Base file changed: '+name)
+    out=Path(args.output);out.mkdir(parents=True,exist_ok=False)
+    started=time.time()
+    deadline=min(started+900,w['started_at']+c['stage_seconds']-c['reserve_seconds'])
+    check_deadline(deadline)
+    try:
+        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+            raise RuntimeError('BF16 CUDA required')
+        tokenizer=AutoTokenizer.from_pretrained(args.model,local_files_only=True)
+        for split in ['train','domain_val','domain_test','general_val','general_test']:
+            for row in rows(data/(split+'.jsonl')):
+                check_deadline(deadline)
+                expected=tokenizer.encode(row['text'],add_special_tokens=False)+[tokenizer.eos_token_id]
+                actual=row['ids']
+                if split=='train':correct=expected==actual
+                elif split.startswith('domain'):correct=expected[-len(actual):]==actual
+                else:correct=expected[:len(actual)-1]+[tokenizer.eos_token_id]==actual
+                if not correct:raise ValueError('Prepared token IDs differ from official base tokenizer')
+        bench=read_json(data/'benchmarks.json')
+        for tasks in bench.values():
+            for q in tasks:
+                n=len(tokenizer.encode(q['prompt'],add_special_tokens=False))
+                n+=max(len(tokenizer.encode(s,add_special_tokens=False)) for s in q['choices'])
+                if n>c['sequence_length']:
+                    raise ValueError('Benchmark prompt exceeds 1024; revise protocol before training: '+q['id'])
+        model=add_lora(load_model(args.model),c)
+        model.config.use_cache=False
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False})
+        optimizer=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=c['learning_rate'])
+        blocks=list(packed_blocks(rows(data/'train.jsonl'),c['sequence_length']))
+        needed=20*c['accumulation_steps']
+        if len(blocks)<needed:raise ValueError('Not enough unique blocks for 20-step smoke')
+        train_start=time.time();seen=0
+        for i in range(20):
+            group=blocks[i*c['accumulation_steps']:(i+1)*c['accumulation_steps']]
+            loss=optimize_group(model,optimizer,group,deadline)
+            seen+=sum(map(len,group))
+            print({'smoke_step':i+1,'loss':loss},flush=True)
+        torch.cuda.synchronize();throughput=seen/(time.time()-train_start)
+        sample=rows(data/'domain_val.jsonl')[:4]
+        before=evaluate_documents(model,sample,c['sequence_length'],deadline)['nll']
+        model.save_pretrained(out/'smoke_adapter')
+        del optimizer,model
+        torch.cuda.empty_cache()
+        model=PeftModel.from_pretrained(load_model(args.model),out/'smoke_adapter')
+        after=evaluate_documents(model,sample,c['sequence_length'],deadline)['nll']
+        if abs(before-after)>1e-4:raise ValueError('Reload changed evaluation loss')
+        # Profile validation data, never inspect the test loss for scheduling.
+        eval_start=time.time()
+        val={k:rows(data/(k+'_val.jsonl')) for k in ['domain','general']}
+        for docs in val.values():evaluate_documents(model,docs[:10],c['sequence_length'],deadline)
+        eval_rate=sum(sum(len(r['ids'])-1 for r in docs[:10]) for docs in val.values())/(time.time()-eval_start)
+        bench=read_json(data/'benchmarks.json')
+        # Synthetic prompts probe cost; do not access final benchmark labels/results.
+        probes=[{'id':str(i),'prompt':'请判断下面文本是否幽默。\n'+('这是一段用于测速的日常对话。'*40)+'\n答案：',
+                 'choices':['A','B','C','D'],'gold':0} for i in range(10)]
+        eval_start=time.time();score_questions(model,tokenizer,probes,deadline)
+        questions_per_second=10/(time.time()-eval_start)
+        # Conservative estimates; actual final evaluation remains deadline bounded.
+        final_estimate=1.5*2*(2*c['eval_token_cap']/eval_rate + sum(map(len,bench.values()))/questions_per_second)
+        if final_estimate>c['reserve_seconds']-180:
+            raise ValueError(f'Estimated final evaluation {final_estimate:.0f}s exceeds reserve; discuss protocol/budget')
+        available=max(0,min(c['training_seconds'],w['started_at']+c['stage_seconds']-c['reserve_seconds']-time.time()))
+        train_estimate=m['train_tokens']/throughput
+        val_tokens=sum(sum(len(r['ids'])-1 for r in docs) for docs in val.values())
+        import math
+        evaluations=math.ceil(math.ceil(m['train_tokens']/8192)/c['eval_steps'])+1
+        loop_estimate=1.25*(train_estimate+evaluations*val_tokens/eval_rate)
+        if loop_estimate>available:
+            raise ValueError(f'Estimated training+validation {loop_estimate:.0f}s exceeds {available:.0f}s; discuss smaller data')
+        report={'status':'passed','model_path':str(Path(args.model).resolve()),
+            'manifest_sha256':sha256(data/'manifest.json'),'window_started_at':w['started_at'],
+            'elapsed_seconds':time.time()-started,'tokens_per_second':throughput,
+            'estimated_training_validation_seconds':loop_estimate,'estimated_final_eval_seconds':final_estimate,
+            'reload_nll_delta':abs(before-after),'peak_memory_bytes':torch.cuda.max_memory_allocated()}
+        check_deadline(deadline);write_json(out/'readiness.json',report)
+    except Exception as exc:
+        write_json(out/'readiness.json',{'status':'failed','error':repr(exc)})
+        raise
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('action',choices=['start-window','download','preflight'])
+    p.add_argument('--config',default='configs/midtrain.json')
+    p.add_argument('--output',required=True)
+    p.add_argument('--window');p.add_argument('--model');p.add_argument('--data')
+    a=p.parse_args()
+    if a.action!='start-window' and not a.window:p.error('--window required')
+    if a.action=='preflight' and not (a.model and a.data):p.error('--model and --data required')
+    {'start-window':start_window,'download':download,'preflight':preflight}[a.action](a)
+
+
+if __name__=='__main__':main()
