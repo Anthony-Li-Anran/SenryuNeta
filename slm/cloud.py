@@ -5,13 +5,25 @@ from pathlib import Path
 from .protocol import read_json,write_json,sha256,verify_manifest,check_deadline
 
 
+def estimate_training_seconds(config, train_tokens, throughput, validation_tokens, eval_rate):
+    """Include baseline validation and every scheduled/final validation pass."""
+    import math
+    blocks=math.ceil(train_tokens/config['sequence_length'])
+    steps=math.ceil(blocks/config['accumulation_steps'])
+    evaluations=steps//config['eval_steps']+int(steps%config['eval_steps']!=0)
+    return 1.25*(train_tokens/throughput+(evaluations+1)*validation_tokens/eval_rate)
+
+
 def start_window(args):
     c=read_json(args.config);now=time.time()
+    started_at=args.started_at if args.started_at is not None else now
+    if started_at>now or now-started_at>=c['window_seconds']:
+        raise ValueError('Instance start must be in the past and within the approved window')
     p=Path(args.output);p.parent.mkdir(parents=True,exist_ok=True)
     with p.open('x',encoding='utf-8') as f:
         import json
-        json.dump({'started_at':now,'deadline':now+c['window_seconds'],
-                   'note':'Start at instance boot; process exit does not stop billing'},f)
+        json.dump({'started_at':started_at,'deadline':started_at+c['window_seconds'],
+                   'recorded_at':now,'note':'Count from instance boot; process exit does not stop billing'},f)
 
 
 def download(args):
@@ -108,11 +120,8 @@ def preflight(args):
         if final_estimate>c['reserve_seconds']-180:
             raise ValueError(f'Estimated final evaluation {final_estimate:.0f}s exceeds reserve; discuss protocol/budget')
         available=max(0,min(c['training_seconds'],w['started_at']+c['stage_seconds']-c['reserve_seconds']-time.time()))
-        train_estimate=m['train_tokens']/throughput
         val_tokens=sum(sum(len(r['ids'])-1 for r in docs) for docs in val.values())
-        import math
-        evaluations=math.ceil(math.ceil(m['train_tokens']/8192)/c['eval_steps'])+1
-        loop_estimate=1.25*(train_estimate+evaluations*val_tokens/eval_rate)
+        loop_estimate=estimate_training_seconds(c,m['train_tokens'],throughput,val_tokens,eval_rate)
         if loop_estimate>available:
             raise ValueError(f'Estimated training+validation {loop_estimate:.0f}s exceeds {available:.0f}s; discuss smaller data')
         report={'status':'passed','model_path':str(Path(args.model).resolve()),
@@ -131,6 +140,7 @@ def main():
     p.add_argument('action',choices=['start-window','download','preflight'])
     p.add_argument('--config',default='configs/midtrain.json')
     p.add_argument('--output',required=True)
+    p.add_argument('--started-at',type=float,help='Actual instance boot time as Unix epoch seconds')
     p.add_argument('--window');p.add_argument('--model');p.add_argument('--data')
     a=p.parse_args()
     if a.action!='start-window' and not a.window:p.error('--window required')

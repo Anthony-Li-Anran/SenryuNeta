@@ -23,6 +23,7 @@
 | `slm/train.py` | 一次正式训练、周期验证；仅用验证集选检查点，不接触测试分数 |
 | `slm/evaluate.py` | 锁定一个检查点，Base 与适配模型配对测试、bootstrap 区间与验收报告 |
 | `slm/backup.py` | 连同精确训练包、选定适配器和日志一起归档并生成 SHA256；仍需复制到实例外并校验 |
+| `slm/execute.py` | 一次运行正式训练与最终评测；训练失败或评测失败时仍尝试本地归档 |
 
 LoRA 冻结基座权重但仍需经过基座前向和反向传播，所以训练时间不能按可训练参数比例直接缩小。训练 packing 用 EOS 分隔文档，允许跨文档因果注意力；评测按独立文档，1024 长度、相邻窗口重叠 1 token，每个目标只计一次，两次模型评测口径相同。
 
@@ -57,17 +58,15 @@ python -m slm.prepare --input Data/processed/midtrain_canonical.jsonl --benchmar
 
 ## 云端顺序（数据通过后，用户提供连接）
 
-模型权重约 8.05 GB，含依赖、数据、缓存及检查点建议可用磁盘至少 30 GB。记录实例实际开机时间；`start-window` 必须开机即执行，不能训练开始才计时。若连接延迟，应把实际开机时间写入窗口记录；不能靠删除记录重新计时。
+模型权重约 8.05 GB，含依赖、数据、缓存及检查点建议可用磁盘至少 30 GB。记录实例实际开机时间；`start-window` 必须开机即执行，不能训练开始才计时。若连接延迟，命令加 `--started-at <实际开机的 Unix 秒数>`；不能靠删除记录重新计时。
 
 ```bash
 python -m slm.cloud start-window --output artifacts/cloud_window.json
 python -m slm.cloud download --window artifacts/cloud_window.json --output artifacts/qwen3-4b-base
 python -m slm.cloud preflight --window artifacts/cloud_window.json --model artifacts/qwen3-4b-base --data Data/processed/midtrain --output runs/preflight
-python -m slm.train --model artifacts/qwen3-4b-base --data Data/processed/midtrain --window artifacts/cloud_window.json --readiness runs/preflight/readiness.json --output runs/midtrain
-python -m slm.evaluate --data Data/processed/midtrain --run runs/midtrain
-python -m slm.backup --run runs/midtrain --data Data/processed/midtrain --output artifacts/midtrain_backup.tar.gz
+python -m slm.execute --model artifacts/qwen3-4b-base --data Data/processed/midtrain --window artifacts/cloud_window.json --readiness runs/preflight/readiness.json --output runs/midtrain --backup artifacts/midtrain_backup.tar.gz
 ```
 
-每条成功并核对结果才执行下一条，不使用无条件串联启动。正式训练从原始 Base 开始，丢弃烟测 adapter。训练输出目录不可覆盖；最终测试锁禁止重复看测试结果换检查点。故障后不要自动删锁重跑，先报告。
+每条成功并核对结果才执行下一条，不使用无条件串联启动。正式训练从原始 Base 开始，丢弃烟测 adapter。训练输出目录不可覆盖；最终测试锁禁止重复看测试结果换检查点。即使训练或评测报错，执行入口也会尝试把已产生的运行记录与精确数据包归档；故障后不要自动删锁重跑，先报告。
 
 截止时间在每次计算/评测前检查，正在运行的单次 GPU kernel 不能瞬间中断，因此保留备份余量；程序停止不等于实例关机。下载由子进程执行，达到截止时间会终止下载进程。训练不自动恢复或追加预算。结束后将归档和校验文件复制到本机/持久存储，验证 SHA256，再核对平台停机状态。
