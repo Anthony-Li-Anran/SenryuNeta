@@ -2,9 +2,9 @@
 
 ## 当前结果
 
-本机 Conda `llm` 中完成 12 项协议/数据/评测测试；微型随机 Qwen3（2 层、hidden=32）完成 20 步 LoRA CPU 训练、冻结权重核验、保存重载。NLL 从 4.865730 降至 4.368844，重载相同。这只验证代码流程，不代表 Qwen3-4B 的效果、显存或吞吐。训练包的 manifest 记录准确 token 数、配比、划分和文件哈希；领域验证与测试都只包含相声，LCCC 只作训练混合。
+本机 Conda `llm` 中完成 13 项协议/数据/评测测试；微型随机 Qwen3（2 层、hidden=32）完成 20 步 LoRA CPU 训练、冻结权重核验、保存重载。NLL 从 4.865730 降至 4.368844，重载相同。这只验证代码流程，不代表 Qwen3-4B 的效果、显存或吞吐。训练包含 1,999,886 个 token（相声 1,199,989、对话 399,985、通用 399,912）；领域验证与测试各 80 篇相声，通用验证与测试各 80 篇，原始组跨集合重叠为 0。`manifest.json` 记录精确哈希。
 
-已经改用 [FreedomIntelligence/crosstalk-generation](https://github.com/FreedomIntelligence/crosstalk-generation) 的完整相声剧本：原始 train 2948 篇、dev 368 篇，严格 UTF-8 解码与结构过滤后保留 train 2693、dev 365 篇。原始 zip 和规范化语料存本机 Git 忽略目录。配比为相声 60%、LCCC 对话 20%、Ultra-FineWeb 中文 20%；网页仅取内部 `SkyPile` 来源记录。远程 4B 显存、吞吐仍需实测。
+已经改用 [FreedomIntelligence/crosstalk-generation](https://github.com/FreedomIntelligence/crosstalk-generation) 的完整相声剧本：原始 train 2948 篇、dev 368 篇，严格 UTF-8 解码与结构过滤后保留 train 2693、dev 365 篇。原始 zip 和规范化语料存本机 Git 忽略目录。配比为相声 60%、LCCC 对话 20%、Ultra-FineWeb 中文 20%；网页仅取内部 `SkyPile` 来源记录，并过滤开头明显带推广词的页面。远程 4B 显存、吞吐仍需实测。
 
 已用本地 Qwen 分词器核对固定种子、每学科 10 题的 CMMLU 670 题子集：1-shot 提示最长 400 token，无超出 1024 的样本。未运行模型答题或查看模型测试成绩；云端仍会用官方 4B 分词器复核全部输入。
 

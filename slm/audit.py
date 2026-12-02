@@ -24,7 +24,7 @@ def audit(input_path,output,seed=42):
     for k,rows in categories.items():
         if len(rows)<50:raise ValueError('Insufficient audit candidates')
         sample=rng.sample(rows,50)
-        passed=sum(quality(r['text']) for r in sample)
+        passed=sum(quality(r['text'],k) for r in sample)
         result[k]={'reviewer':'slm.audit structural checks, not human content review',
             'provenance_evidence':provenance['sources'],
             'usage_terms':'Official upstream repository/dataset terms; user to verify downstream sharing rights',

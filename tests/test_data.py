@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from slm.prepare import prepare,ALLOWED
 from slm.protocol import read_json,write_json,sha256,verify_manifest
+from slm.corpus import quality
 
 
 class Tokenizer:
@@ -13,6 +14,11 @@ class Tokenizer:
 
 
 class DataTests(unittest.TestCase):
+    def test_general_promotion_filter(self):
+        text='这是一段关于日常生活的中文叙述，记录天气变化和朋友之间的普通谈话。'
+        self.assertTrue(quality(text,'general'))
+        self.assertFalse(quality('点击关注，'+text,'general'))
+
     def test_pipeline_preserves_groups_mix_and_determinism(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);rng=random.Random(77);source=p/'source.jsonl'

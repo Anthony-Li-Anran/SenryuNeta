@@ -7,11 +7,18 @@ from pathlib import Path
 from .protocol import sha256,write_json
 
 
-def quality(text):
+PROMOTION = ('点击', '关注', '包邮', '厂家', '客服', '公众号', '扫码', '在线咨询',
+             '立即购买', '欢迎咨询', '报名时间', '考试时间', '小编', '优惠价',
+             '联系电话', '拨打电话', '课程设置', '产品价格', '购买链接')
+
+
+def quality(text, category=None):
     text=text.strip()
     if not 25<=len(text)<=10000 or '\ufffd' in text or '\x00' in text:
         return False
     han=len(re.findall(r'[\u4e00-\u9fff]',text))
+    if category=='general' and any(term in text[:250] for term in PROMOTION):
+        return False
     return han>=20 and han/len(text)>=.40 and len(set(text))>=15
 
 
@@ -32,7 +39,7 @@ def convert(crosstalk_dir,dialogue,web,output):
                         text=z.read(name).decode('utf-8',errors='strict').strip()
                     except (UnicodeError,KeyError,ValueError):
                         rejected[split]+=1;continue
-                    if not metadata.get('source') or not quality(text):
+                    if not metadata.get('source') or not quality(text,'crosstalk'):
                         rejected[split]+=1;continue
                     identifier=split+'/'+Path(name).stem
                     row={'text':text,'source':'FreedomIntelligence/crosstalk-generation',
@@ -54,7 +61,7 @@ def convert(crosstalk_dir,dialogue,web,output):
                         continue
                     value=r.get('text')
                     text='\n'.join(value) if isinstance(value,list) and all(isinstance(x,str) for x in value) else value
-                    if not isinstance(text,str) or not quality(text):
+                    if not isinstance(text,str) or not quality(text,category):
                         rejected[category]+=1;continue
                     ident=category+'/'+str(i)
                     dest.write(json.dumps({'text':text,'source':origin,'category':category,
@@ -63,7 +70,7 @@ def convert(crosstalk_dir,dialogue,web,output):
                         'original_web_source':r.get('source')},ensure_ascii=False)+'\n')
                     counts[category]+=1
     write_json(str(out)+'.provenance.json',{'output_sha256':sha256(out),'sources':sources,
-        'counts':counts,'rejected':rejected,'quality_rule':'UTF-8 strict; 25-10000 characters; >=20 Han; >=40% Han; >=15 unique characters; no replacement/null'})
+        'counts':counts,'rejected':rejected,'quality_rule':'UTF-8 strict; 25-10000 characters; >=20 Han; >=40% Han; >=15 unique characters; no replacement/null; general: reject listed promotion phrases in first 250 characters'})
 
 
 if __name__=='__main__':
