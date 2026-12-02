@@ -61,7 +61,7 @@ def preflight(args):
                 actual=row['ids']
                 if split=='train':correct=expected==actual
                 elif split.startswith('domain'):correct=expected[-len(actual):]==actual
-                else:correct=expected[:len(actual)-1]+[tokenizer.eos_token_id]==actual
+                else:correct=(expected==actual or expected[:len(actual)-1]+[tokenizer.eos_token_id]==actual)
                 if not correct:raise ValueError('Prepared token IDs differ from official base tokenizer')
         bench=read_json(data/'benchmarks.json')
         for tasks in bench.values():

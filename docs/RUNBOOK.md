@@ -4,6 +4,8 @@
 
 本机 Conda `llm` 中完成 13 项协议/数据/评测测试；微型随机 Qwen3（2 层、hidden=32）完成 20 步 LoRA CPU 训练、冻结权重核验、保存重载。NLL 从 4.865730 降至 4.368844，重载相同。这只验证代码流程，不代表 Qwen3-4B 的效果、显存或吞吐。训练包含 1,999,886 个 token（相声 1,199,989、对话 399,985、通用 399,912）；领域验证与测试各 80 篇相声，通用验证与测试各 80 篇，原始组跨集合重叠为 0。`manifest.json` 记录精确哈希。
 
+另有 `python -m slm.rehearsal`：在临时目录里用随机小 Qwen3 串起训练、LoRA 保存、Base 与适配后配对评测、验收报告及数据/模型归档，并验证归档内文件。该 CPU 演练通过；它不调用正式 CUDA 训练入口，不提供 4090 显存/速度或真实模型质量结论。短篇通用评测原本重复添加 EOS，已修正并重新生成训练包及 SHA256 归档。
+
 已经改用 [FreedomIntelligence/crosstalk-generation](https://github.com/FreedomIntelligence/crosstalk-generation) 的完整相声剧本：原始 train 2948 篇、dev 368 篇，严格 UTF-8 解码与结构过滤后保留 train 2693、dev 365 篇。原始 zip 和规范化语料存本机 Git 忽略目录。配比为相声 60%、LCCC 对话 20%、Ultra-FineWeb 中文 20%；网页仅取内部 `SkyPile` 来源记录，并过滤开头明显带推广词的页面。远程 4B 显存、吞吐仍需实测。
 
 已用本地 Qwen 分词器核对固定种子、每学科 10 题的 CMMLU 670 题子集：1-shot 提示最长 400 token，无超出 1024 的样本。未运行模型答题或查看模型测试成绩；云端仍会用官方 4B 分词器复核全部输入。
@@ -33,6 +35,7 @@ $env:HF_HUB_OFFLINE='1'
 $env:TRANSFORMERS_OFFLINE='1'
 python -m unittest discover -s tests -v
 python -m slm.smoke
+python -m slm.rehearsal
 ```
 
 未安装新依赖。锁定现有版本见 `requirements.txt`；远程须检查 Python/CUDA/PyTorch 相容性，再安装，不应先覆盖云平台已有 GPU 驱动。无需 vLLM、SGLang、FlashAttention 自定义编译。

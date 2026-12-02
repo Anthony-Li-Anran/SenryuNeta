@@ -78,7 +78,12 @@ def prepare(input_file, benchmark_file, audit_file, tokenizer, config, output):
             if dest=='unused':continue
             for r in group:
                 # Keep the closing context, where a punchline often appears.
-                clipped={**r,'ids':r['ids'][-config['sequence_length']:]} if domain=='domain' else {**r,'ids':r['ids'][:config['sequence_length']-1]+[tokenizer.eos_token_id]}
+                if domain=='domain':
+                    clipped={**r,'ids':r['ids'][-config['sequence_length']:]}
+                elif len(r['ids'])>config['sequence_length']:
+                    clipped={**r,'ids':r['ids'][:config['sequence_length']-1]+[tokenizer.eos_token_id]}
+                else:
+                    clipped=r
                 if (len(splits[dest]) < config['eval_documents'] and
                         counts[dest]+len(clipped['ids']) <= config['eval_token_cap']):
                     splits[dest].append(clipped)
