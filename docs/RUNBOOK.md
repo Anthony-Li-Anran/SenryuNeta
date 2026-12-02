@@ -70,3 +70,30 @@ python -m slm.execute --model artifacts/qwen3-4b-base --data Data/processed/midt
 每条成功并核对结果才执行下一条，不使用无条件串联启动。正式训练从原始 Base 开始，丢弃烟测 adapter。训练输出目录不可覆盖；最终测试锁禁止重复看测试结果换检查点。即使训练或评测报错，执行入口也会尝试把已产生的运行记录与精确数据包归档；故障后不要自动删锁重跑，先报告。
 
 截止时间在每次计算/评测前检查，正在运行的单次 GPU kernel 不能瞬间中断，因此保留备份余量；程序停止不等于实例关机。下载由子进程执行，达到截止时间会终止下载进程。训练不自动恢复或追加预算。结束后将归档和校验文件复制到本机/持久存储，验证 SHA256，再核对平台停机状态。
+
+## 第二轮 Mid-train
+
+使用 [第二轮方案](MIDTRAIN_RETRY_PLAN.md) 和 `configs/midtrain_retry.json`。冻结包复用上一轮训练文件与 benchmark 的字节，只替换验证集和独立测试集。新领域数据按长度匹配，每个集合各 120 篇。独立测试域 NLL 改善点估计至少 3%，配对区间下限至少 2%，通用退化区间上限至多 3%。
+
+本机更新包的入口如下。输出目录须为新目录，冻结后保留数据包与哈希。
+
+```powershell
+python -m slm.prepare_retry --canonical Data/processed/midtrain_canonical.jsonl --previous Data/processed/midtrain --official-train-archive Data/raw/crosstalk_official/train_raw.zip --tokenizer artifacts/tokenizer --output Data/processed/midtrain_retry
+python -m slm.rehearsal --retry
+```
+
+云端解包到 `Data/processed/midtrain_retry`，先校验压缩包 SHA256。以实际开机时间设置 `BOOT_EPOCH`。可核验复用上一轮原始权重目录，如果缺失再执行固定 revision 下载。日志、预检与结果使用第二轮专用路径。
+
+```bash
+CFG=configs/midtrain_retry.json
+WINDOW=artifacts/cloud_window_retry.json
+MODEL=artifacts/qwen3-4b-base
+DATA=Data/processed/midtrain_retry
+python -m slm.cloud start-window --config "$CFG" --output "$WINDOW" --started-at "$BOOT_EPOCH"
+# If the pinned model files and download_manifest.json are missing:
+# python -m slm.cloud download --config "$CFG" --window "$WINDOW" --output "$MODEL"
+python -m slm.cloud preflight --config "$CFG" --window "$WINDOW" --model "$MODEL" --data "$DATA" --output runs/preflight_retry
+python -m slm.execute --config "$CFG" --window "$WINDOW" --model "$MODEL" --data "$DATA" --readiness runs/preflight_retry/readiness.json --output runs/midtrain_retry --backup artifacts/midtrain_retry_backup.tar.gz
+```
+
+逐项核对后执行，预检通过且训练估算仍在剩余窗口内才开训。阶段 75 分钟上限含开机准备、预检、训练、最终评测、归档和传输。正式训练含验证最多 30 分钟，训练前预留 20 分钟给最终评测与备份。达到通过条件或预算上限后，下载并核验归档，再关机。

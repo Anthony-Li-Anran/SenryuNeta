@@ -85,7 +85,7 @@ class StopPolicy:
         self.best = base_domain
         self.plateau = self.passed = self.degraded = 0
 
-    def observe(self, domain, general):
+    def observe(self, domain, general, step=0):
         if not all(math.isfinite(x) and x > 0 for x in [domain, general]):
             raise ValueError("Non-finite or invalid validation loss")
         r = (self.base_domain - domain) / self.base_domain
@@ -100,11 +100,14 @@ class StopPolicy:
         reason = None
         if self.degraded >= 2:
             reason = 'general_degradation'
-        elif self.passed >= 2:
+        elif self.c.get('stop_on_validation_target', True) and self.passed >= 2:
             reason = 'validation_target'
-        elif self.plateau >= self.c['patience']:
+        elif step >= self.c.get('min_plateau_step', 0) and self.plateau >= self.c['patience']:
             reason = 'plateau'
-        return {'R': r, 'G': g, 'eligible': g <= self.c['general_degradation'], 'stop': reason}
+        eligible = g <= self.c['general_degradation']
+        if self.c.get('require_domain_validation_target', False):
+            eligible = eligible and r >= self.c['domain_improvement']
+        return {'R': r, 'G': g, 'eligible': eligible, 'stop': reason}
 
 
 def check_deadline(deadline):

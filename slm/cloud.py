@@ -1,5 +1,6 @@
 """Explicit cloud preparation commands; never launches training implicitly."""
 import argparse
+import random
 import time
 from pathlib import Path
 from .protocol import read_json,write_json,sha256,verify_manifest,check_deadline
@@ -30,9 +31,9 @@ def download(args):
     import subprocess
     import sys
     c=read_json(args.config);w=read_json(args.window)
-    check_deadline(w['started_at']+c['stage_seconds']-c['reserve_seconds'])
     path=Path(args.output)
-    deadline=w['started_at']+c['stage_seconds']-c['reserve_seconds']
+    deadline=min(w['started_at']+c['stage_seconds'], w['deadline'])-c['reserve_seconds']
+    check_deadline(deadline)
     script=("import sys; from huggingface_hub import snapshot_download; "
             "snapshot_download(sys.argv[1],revision=sys.argv[2],local_dir=sys.argv[3],"
             "allow_patterns=['*.json','*.safetensors','*.txt','LICENSE'])")
@@ -41,7 +42,7 @@ def download(args):
     write_json(path/'download_manifest.json',{'model':c['model'],'revision':c['revision'],
         'files':{p.name:sha256(p) for p in path.iterdir() if p.is_file() and p.name!='download_manifest.json'}})
     # Transfers are not GPU work; timeout does not imply the provider stopped billing.
-    check_deadline(w['started_at']+c['stage_seconds']-c['reserve_seconds'])
+    check_deadline(deadline)
 
 
 def preflight(args):
@@ -60,13 +61,16 @@ def preflight(args):
         if sha256(Path(args.model)/name)!=digest:raise ValueError('Base file changed: '+name)
     out=Path(args.output);out.mkdir(parents=True,exist_ok=False)
     started=time.time()
-    deadline=min(started+900,w['started_at']+c['stage_seconds']-c['reserve_seconds'])
+    train_cutoff=min(w['started_at']+c['stage_seconds'], w['deadline'])-c['reserve_seconds']
+    deadline=min(started+900,train_cutoff)
     check_deadline(deadline)
     try:
         if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
             raise RuntimeError('BF16 CUDA required')
         tokenizer=AutoTokenizer.from_pretrained(args.model,local_files_only=True)
+        split_tokens = {}
         for split in ['train','domain_val','domain_test','general_val','general_test']:
+            split_tokens[split] = 0
             for row in rows(data/(split+'.jsonl')):
                 check_deadline(deadline)
                 # Preparation tokenizes stripped text and preserves the original in the bundle.
@@ -76,6 +80,11 @@ def preflight(args):
                 elif split.startswith('domain'):correct=expected[-len(actual):]==actual
                 else:correct=(expected==actual or expected[:len(actual)-1]+[tokenizer.eos_token_id]==actual)
                 if not correct:raise ValueError('Prepared token IDs differ from official base tokenizer')
+                split_tokens[split] += len(actual)
+        if split_tokens.pop('train') != m['train_tokens']:
+            raise ValueError('Frozen training token count differs from manifest')
+        if 'evaluation_input_tokens' in m and split_tokens != m['evaluation_input_tokens']:
+            raise ValueError('Frozen evaluation token counts differ from manifest')
         bench=read_json(data/'benchmarks.json')
         for tasks in bench.values():
             for q in tasks:
@@ -108,19 +117,22 @@ def preflight(args):
         # Profile validation data, never inspect the test loss for scheduling.
         eval_start=time.time()
         val={k:rows(data/(k+'_val.jsonl')) for k in ['domain','general']}
-        for docs in val.values():evaluate_documents(model,docs[:10],c['sequence_length'],deadline)
-        eval_rate=sum(sum(len(r['ids'])-1 for r in docs[:10]) for docs in val.values())/(time.time()-eval_start)
-        bench=read_json(data/'benchmarks.json')
+        rng = random.Random(c['seed'])
+        samples = [rng.sample(docs, min(10, len(docs))) for docs in val.values()]
+        for docs in samples:
+            evaluate_documents(model,docs,c['sequence_length'],deadline)
+        eval_rate=sum(len(row['ids'])-1 for docs in samples for row in docs)/(time.time()-eval_start)
         # Synthetic prompts probe cost; do not access final benchmark labels/results.
         probes=[{'id':str(i),'prompt':'请判断下面文本是否幽默。\n'+('这是一段用于测速的日常对话。'*40)+'\n答案：',
                  'choices':['A','B','C','D'],'gold':0} for i in range(10)]
         eval_start=time.time();score_questions(model,tokenizer,probes,deadline)
         questions_per_second=10/(time.time()-eval_start)
         # Conservative estimates; actual final evaluation remains deadline bounded.
-        final_estimate=1.5*2*(2*c['eval_token_cap']/eval_rate + sum(map(len,bench.values()))/questions_per_second)
+        test_tokens = split_tokens['domain_test'] + split_tokens['general_test']
+        final_estimate=1.5*2*(test_tokens/eval_rate + sum(map(len,bench.values()))/questions_per_second)
         if final_estimate>c['reserve_seconds']-180:
             raise ValueError(f'Estimated final evaluation {final_estimate:.0f}s exceeds reserve; discuss protocol/budget')
-        available=max(0,min(c['training_seconds'],w['started_at']+c['stage_seconds']-c['reserve_seconds']-time.time()))
+        available=max(0,min(c['training_seconds'],train_cutoff-time.time()))
         val_tokens=sum(sum(len(r['ids'])-1 for r in docs) for docs in val.values())
         loop_estimate=estimate_training_seconds(c,m['train_tokens'],throughput,val_tokens,eval_rate)
         if loop_estimate>available:

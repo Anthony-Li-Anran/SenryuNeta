@@ -51,7 +51,8 @@ def evaluate_documents(model, documents, length, deadline=float('inf')):
                 count += n
             if not count or not math.isfinite(total):
                 raise ValueError('Invalid evaluation document/loss')
-            results.append({'source_id':doc['source_id'], 'loss_sum':total, 'tokens':count})
+            results.append({'source_id':doc['source_id'], 'loss_sum':total, 'tokens':count,
+                            **{key:doc[key] for key in ('group_id','length_stratum') if key in doc}})
         nll=sum(x['loss_sum'] for x in results)/sum(x['tokens'] for x in results)
         return {'nll':nll,'ppl':math.exp(nll),'documents':results}
     finally:

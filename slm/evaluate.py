@@ -1,23 +1,54 @@
 """One final, locked test evaluation of the validation-selected adapter."""
 import argparse
 import time
+from collections import defaultdict
 from pathlib import Path
 from .protocol import read_json, write_json, verify_manifest, sha256, check_deadline
 from .train import rows
 
 
-def improvement_interval(base, adapted, seed=42):
+def improvement_interval(base, adapted, seed=42, repetitions=1000, stratified=False):
     import numpy as np
-    a,b=base['documents'],adapted['documents']
-    if [(x['source_id'],x['tokens']) for x in a] != [(x['source_id'],x['tokens']) for x in b]:
+    a, b = base['documents'], adapted['documents']
+
+    def identity(row):
+        return (row['source_id'], row['tokens'], row.get('group_id'), row.get('length_stratum'))
+
+    if not a or list(map(identity, a)) != list(map(identity, b)):
         raise ValueError('Paired evaluation documents differ')
-    rng=np.random.default_rng(seed)
-    x=np.array([v['loss_sum'] for v in a]); y=np.array([v['loss_sum'] for v in b])
-    values=[]
-    for _ in range(1000):
-        i=rng.integers(0,len(a),len(a))
-        values.append(float((x[i].sum()-y[i].sum())/x[i].sum()))
-    return [float(v) for v in np.quantile(values,[.025,.975])]
+    groups = {}
+    for left, right in zip(a, b):
+        group = left.get('group_id', left['source_id'])
+        stratum = left['length_stratum'] if stratified else ''
+        totals = groups.setdefault(group, [stratum, 0., 0.])
+        if totals[0] != stratum:
+            raise ValueError('A document group crosses bootstrap strata')
+        totals[1] += left['loss_sum']
+        totals[2] += right['loss_sum']
+
+    strata = defaultdict(list)
+    for stratum, left, right in groups.values():
+        strata[stratum].append((left, right))
+    rng = np.random.default_rng(seed)
+    sampled_sums = np.zeros((repetitions, 2))
+    for values in strata.values():
+        losses = np.array(values)
+        indices = rng.integers(0, len(losses), (repetitions, len(losses)))
+        sampled_sums += losses[indices].sum(axis=1)
+    baseline = sampled_sums[:, 0]
+    changes = (baseline - sampled_sums[:, 1]) / baseline
+    return [float(v) for v in np.quantile(changes, [.025, .975])]
+
+
+def acceptance_checks(config, domain, general, domain_ci, general_ci, drops):
+    minimum = config.get('domain_ci_minimum')
+    return {
+        'domain_point_estimate': domain >= config['domain_improvement'],
+        'domain_ci_lower': domain_ci[0] > 0 if minimum is None else domain_ci[0] >= minimum,
+        'general_degradation': (general_ci[1] if config.get('require_general_ci') else general)
+                               <= config['general_degradation'],
+        **{name: drop <= config['benchmark_drop'] for name, drop in drops.items()},
+    }
 
 
 def benchmark_interval(base,adapted,metric,seed=42):
@@ -73,16 +104,21 @@ def run(args):
         b,a=results['base'],results['adapted']
         r=(b['nll']['domain']['nll']-a['nll']['domain']['nll'])/b['nll']['domain']['nll']
         g=(a['nll']['general']['nll']-b['nll']['general']['nll'])/b['nll']['general']['nll']
-        ci=improvement_interval(b['nll']['domain'],a['nll']['domain'],c['seed'])
+        repetitions = c.get('bootstrap_repetitions', 1000)
+        ci = improvement_interval(b['nll']['domain'], a['nll']['domain'], c['seed'],
+                                  repetitions, stratified='domain_short_documents' in c)
+        general_improvement_ci = improvement_interval(b['nll']['general'], a['nll']['general'],
+                                                       c['seed'], repetitions)
+        general_ci = [-general_improvement_ci[1], -general_improvement_ci[0]]
         drops={k:b['benchmarks'][k][metric]-a['benchmarks'][k][metric]
                for k,metric in [('cmmlu','accuracy'),('humorwb','macro_f1')]}
         intervals={k:benchmark_interval(b['benchmarks'][k],a['benchmarks'][k],metric,c['seed'])
                    for k,metric in [('cmmlu','accuracy'),('humorwb','macro_f1')]}
         check_deadline(deadline)
-        passed=(r>=c['domain_improvement'] and g<=c['general_degradation'] and
-                ci[0]>0 and all(d<=c['benchmark_drop'] for d in drops.values()))
-        write_json(out/'acceptance.json',{'status':'passed' if passed else 'not_passed',
+        checks = acceptance_checks(c, r, g, ci, general_ci, drops)
+        write_json(out/'acceptance.json',{'status':'passed' if all(checks.values()) else 'not_passed',
             'domain_improvement':r,'general_degradation':g,'domain_improvement_ci95':ci,
+            'general_degradation_ci95':general_ci,'checks':checks,
             'benchmark_drops':drops,'benchmark_change_ci95':intervals,
             'note':'Project thresholds; no claim of official full-benchmark scores'})
     except Exception as exc:

@@ -1,4 +1,5 @@
 """Run a tiny CPU rehearsal of training, paired final evaluation and backup."""
+import argparse
 import json
 import tempfile
 import time
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from .protocol import read_json, sha256, write_json, verify_manifest
 
 
-def run():
+def run(retry=False):
     import torch
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
@@ -19,7 +20,7 @@ def run():
 
     torch.set_num_threads(2)
     torch.manual_seed(42)
-    c = read_json('configs/midtrain.json')
+    c = read_json('configs/midtrain_retry.json' if retry else 'configs/midtrain.json')
     c.update(sequence_length=16, max_tokens=1000, accumulation_steps=2, eval_steps=1,
              lora_rank=4, lora_alpha=8, training_seconds=300, stage_seconds=600,
              reserve_seconds=30)
@@ -41,7 +42,8 @@ def run():
                     'text':'fixture', 'ids':[2,3,4,5,6,7,2,3,4,5,6,1]}
         files={}
         for name, items in [('train',[row(i) for i in range(8)]),
-                            ('domain_test',[row(100+i) for i in range(4)]),
+                            ('domain_test',[dict(row(100+i), length_stratum='short' if i%2 else 'long')
+                                            for i in range(4)]),
                             ('general_test',[row(200+i) for i in range(4)])]:
             p=data_dir/(name+'.jsonl')
             p.write_text(''.join(json.dumps(x)+'\n' for x in items),encoding='utf-8')
@@ -72,7 +74,7 @@ def run():
         with patch('slm.engine.load_model',side_effect=cpu_load):
             evaluate(SimpleNamespace(data=str(data_dir),run=str(run_dir)))
         acceptance=read_json(run_dir/'acceptance.json')
-        if acceptance['status'] not in ('passed','not_passed'):
+        if acceptance['status'] not in ('passed','not_passed') or not acceptance['checks']:
             raise AssertionError('Final evaluation failed')
         backup(run_dir,data_dir,root/'backup.tar.gz')
         with __import__('tarfile').open(root/'backup.tar.gz','r:gz') as tar:
@@ -85,4 +87,7 @@ def run():
             'scope':'synthetic CPU rehearsal; no Qwen3-4B quality or 4090 timing claim'}))
 
 
-if __name__=='__main__':run()
+if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--retry', action='store_true', help='Exercise the second-run acceptance rules')
+    run(parser.parse_args().retry)

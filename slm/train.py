@@ -33,12 +33,16 @@ def run(args):
             or readiness.get('manifest_sha256') != sha256(data/'manifest.json')
             or readiness.get('window_started_at') != window['started_at']):
         raise ValueError('Matching current-window cloud preflight report required')
+    if readiness['estimated_training_validation_seconds'] > train_deadline-time.time():
+        raise TimeoutError('Preflight estimate no longer fits the training window')
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=False)
     started = time.time()
     write_json(out/'run.json', {'config':c,'manifest_sha256':sha256(data/'manifest.json'),
         'started_at':started,'train_deadline':train_deadline,'stage_deadline':stage_deadline,
         'model':str(Path(args.model).resolve()),'status':'running'})
+    write_json(out/'preflight.json', readiness)
+    write_json(out/'cloud_window.json', window)
     random.seed(c['seed']); torch.manual_seed(c['seed'])
     step, seen, best, reason = 0, 0, float('inf'), 'token_or_epoch_limit'
     try:
@@ -65,7 +69,7 @@ def run(args):
             entry = {'step':step,'tokens':seen,'loss':loss,'elapsed_seconds':time.time()-started}
             if step%c['eval_steps']==0 or step==nsteps:
                 metrics = {k:evaluate_documents(model,v,c['sequence_length'],train_deadline) for k,v in val.items()}
-                decision = policy.observe(metrics['domain']['nll'],metrics['general']['nll'])
+                decision = policy.observe(metrics['domain']['nll'],metrics['general']['nll'],step)
                 entry.update({'validation':{k:v['nll'] for k,v in metrics.items()},**decision})
                 if decision['eligible'] and metrics['domain']['nll']<best:
                     best = metrics['domain']['nll']
