@@ -1,6 +1,8 @@
 """Prepare a smaller online-humor Mid-train corpus for independent review."""
 import argparse
 import csv
+import json
+import zipfile
 import math
 import random
 import re
@@ -125,11 +127,13 @@ def annotated_jokes(directory, guard):
                'selection_score': 1.0 if row['HumorLevel'] == '5' else .95}
 
 
-def collect_online(scored, standup, annotated, reviewed_cfun, guard, tokenizer, eos, rejected, excluded):
+def collect_online(scored, standup, annotated, reviewed_cfun, guard, tokenizer, eos, rejected, excluded, labeled_only=False):
     pools = {}
     annotated_rows = list(annotated_jokes(annotated, guard.additional_holdout)) if annotated else []
     groups = (('standup',) if standup else ()) + ('ccl',) + (('tseng',) if annotated else ()) + ('cfun',)
     for group in groups:
+        if labeled_only and group == 'cfun':
+            continue
         path = standup if group == 'standup' else scored/(group+'-vetted.jsonl')
         rows = annotated_rows if group == 'tseng' else records(path)
         src = sorted(rows, key=lambda r: (-r['selection_score'], r['source_id']))
@@ -155,6 +159,38 @@ def collect_online(scored, standup, annotated, reviewed_cfun, guard, tokenizer, 
     return pools
 
 
+def verify_labeled_inputs(cfg, args, root, previous, scored):
+    checks = {
+        'evaluation_parent_manifest_sha256': previous/'manifest.json',
+        'round3_manifest_sha256': root/'midtrain_round3'/'manifest.json',
+        'stage_archive_manifest_sha256': root/'midtrain_round4_reviewed'/'manifest.json',
+        'c3_archive_sha256': Path(args.c3)/'CompleteMetaExportData.zip',
+        'c3_dev_sha256': Path(args.c3)/'dev_raw.zip',
+        'c3_test_sha256': Path(args.c3)/'test_filter_50x20.txt',
+        'dialogue_sha256': root.parent/'raw'/'mixed'/'dialogue.jsonl',
+        'general_sha256': root.parent/'raw'/'mixed'/'web.jsonl',
+        'chime_sha256': Path(args.chime),
+        'ccl_scored_sha256': scored/'ccl-vetted.jsonl',
+    }
+    for key, path in checks.items():
+        if sha256(path) != cfg[key]:
+            raise ValueError(f'Pinned input checksum differs: {key}')
+
+    extension = root.parent/'raw'/'online_humor_extension'
+    if read_json(extension/'revisions.json') != cfg['source_extension_revisions']:
+        raise ValueError('Pinned CCL source revisions differ')
+    for name, digest in cfg['source_extension_sha256'].items():
+        if sha256(extension/name) != digest:
+            raise ValueError(f'Pinned CCL source checksum differs: {name}')
+
+    annotated = Path(args.annotated)
+    if (annotated/'revision.txt').read_text(encoding='utf-8').strip() != cfg['tseng_revision']:
+        raise ValueError('Pinned annotated-humor source revision differs')
+    for name, digest in cfg['tseng_sha256'].items():
+        if sha256(annotated/name) != digest:
+            raise ValueError(f'Pinned annotated-humor source checksum differs: {name}')
+
+
 def prepare(args):
     from tokenizers import Tokenizer
 
@@ -162,10 +198,22 @@ def prepare(args):
     if output.exists():
         raise FileExistsError(output)
     prior = verify_manifest(previous)
-    cfg = {**prior['config'], 'max_tokens': MAX_TOKENS, 'min_train_tokens': MIN_TOKENS,
-           'review_seed': args.review_seed}
-    if args.annotated:
+    cfg = {**prior['config'], 'max_tokens': MAX_TOKENS, 'min_train_tokens': MIN_TOKENS}
+    if args.config:
+        cfg.update(read_json(args.config))
+    elif args.review_seed is not None:
+        cfg['review_seed'] = args.review_seed
+    if args.labeled_only:
+        cfg.pop('online_revisions', None)
+        cfg.pop('online_source_sha256', None)
+    if args.annotated and not args.labeled_only:
         cfg['mix'] = {'online': .15, 'stage': .15, 'dialogue': .40, 'general': .30}
+    if args.labeled_only:
+        if cfg.get('variant') != 'labeled_online_compact_v1':
+            raise ValueError('Labeled-only preparation requires its pinned protocol config')
+        verify_labeled_inputs(cfg, args, root, previous, scored)
+    target_tokens = cfg.get('target_tokens', TARGET_TOKENS)
+    min_train_tokens = cfg['min_train_tokens']
     base = root/'midtrain_round3'
     if sha256(base/'manifest.json') != cfg['round3_manifest_sha256']:
         raise ValueError('Frozen evaluation ancestry changed')
@@ -197,8 +245,10 @@ def prepare(args):
         if len({row['source_id'] for row in decisions}) != len(decisions):
             raise ValueError('Duplicate CFunSet review decisions')
         reviewed_cfun = {row['source_id'] for row in decisions if row['accepted']}
-    sources = collect_online(scored, standup, annotated, reviewed_cfun, guard, tokenizer, eos, rejected, excluded)
+    sources = collect_online(scored, standup, annotated, reviewed_cfun, guard, tokenizer, eos, rejected, excluded, args.labeled_only)
     missing = (set(ONLINE_ORDER) | ({'tseng'} if annotated else set())) - sources.keys()
+    if args.labeled_only:
+        missing.discard('cfun')
     capacity_online = {key: size(rows) for key, rows in sources.items()}
     print('Online candidates', capacity_online, flush=True)
     if missing:
@@ -211,8 +261,44 @@ def prepare(args):
     stage_archive = root/'midtrain_round4_reviewed'
     verify_manifest(stage_archive)
     archived_stage = (row for row in records(stage_archive/'train.jsonl') if row['category'] == 'stage')
+    if args.labeled_only:
+        from .prepare_round4 import clean_stage, KINDS
+        archive = Path(args.c3)/'CompleteMetaExportData.zip'
+        digest = sha256(archive)
+        if digest != read_json(stage_archive/'manifest.json')['config']['c3_archive_sha256']:
+            raise ValueError('Stage archive digest changed')
+        with zipfile.ZipFile(archive) as z:
+            for meta in json.loads(z.read('cleanExportData/meta.json')):
+                if meta['type'] not in KINDS or not meta.get('source'):
+                    continue
+                original = z.read('cleanExportData/'+meta['filePath']).decode('utf8','replace')
+                if not re.search(r'下台|鞠躬|谢幕|谢谢大家|感谢大家|再见|退场|幕落|落幕|剧终|幕闭|谢场|[（(]完[）)]',original[-160:]):
+                    continue
+                clean = clean_stage(original)
+                if not clean or not re.search(r'下台|鞠躬|谢幕|谢谢大家|感谢大家|再见|退场|幕落|落幕|剧终|幕闭|谢场|[（(]完[）)]',clean[0][-110:]):
+                    continue
+                text = re.split(r'(?m)^\s*(?:欢迎加入QQ群|后记[:：])', clean[0], maxsplit=1)[0].rstrip()
+                if not re.search(r'下台|鞠躬|谢幕|谢谢大家|感谢大家|退场|幕落|落幕|剧终|幕闭|谢场|[（(]完[）)]|再见[!！。)）\s]*$|拜拜|干杯', text[-80:]):
+                    continue
+                if re.search(r'校庆|治校|校歌|主题班会', meta['title'] + text):
+                    continue
+                if meta['type'] == '小品' and not re.search(r'赵本山|宋丹丹|范伟|冯巩|蔡明|郭达|沈腾|贾玲|马丽|孙涛|岳云鹏|乔杉|贾冰|张小斐|张小婉|何欢|文松|宋小宝|杨树林|崔志佳|常远|艾伦|潘长江|黄宏|陈佩斯|包贝尔|许君聪|郭冬临|宋晓峰|黄渤|刘亮|王宁|张海燕',text):
+                    if not re.search(r'哈哈|哄堂大笑|观众笑|笑场',text):
+                        continue
+                if re.search(r'企业|客服|保险|公司|宽带|支教|动员|宣传|周年庆|晚会|学习雷锋',meta['title']+text) or STAGE_CONTEXT_NOISE.search(original) or BAD_HUMOR.search(text):
+                    continue
+                ident = 'c3/'+str(meta['idx'])
+                row = dict(source='FreedomIntelligence/crosstalk-generation', category='stage', source_id=ident,
+                           group_id=ident, origin_title=meta['title'], origin_url=meta['source'], text=text)
+                if guard.claim(text,family(row)):
+                    continue
+                row['ids']=encode(tokenizer,eos,text)
+                support['stage'].append(row)
+        archived_stage = ()
     for row in chain(archived_stage, records(previous/'train.jsonl')):
         kind = row['category']
+        if args.labeled_only and kind == 'stage':
+            continue
         if kind not in support or row['source_id'] in excluded or not qualified_support(row):
             continue
         reason = guard.claim(row['text'], family(row))
@@ -220,25 +306,62 @@ def prepare(args):
             rejected[f'{kind}_{reason}'] += 1
             continue
         support[kind].append(row)
+    if args.labeled_only:
+        from .prepare_round4 import support_pool
+        raw_web = root.parent/'raw'/'mixed'/'web.jsonl'
+        promo = re.compile(r'公司|我们提供|我们的客户|期待与您|产品描述|运势|申请流程|秒杀|规划教材|句子翻译|服务中心|为您提供|新闻动态|产品开发|咨询|代办|方剂集锦|集团|优惠|立即购买')
+        web_noise = re.compile(r'[\ue000-\uf8ff]|赌[博场]|刷题|备考|培训.{0,8}平台|联系方式|播放机|购买|赞赏有加|养卡|不瞒你说|故事讲术|配套的专用|点击|扫码|热线')
+        # Prefer self-contained explanatory articles over catalogues and web copy.
+        catalogue = re.compile(r'产品|型号|关注.{0,6}错过|解决方案|领先地位|量子原理|供应商|商标注册|厂家|购置|经销商|客服|热线')
+        def standalone(text):
+            definitions = re.findall(r'(?m)^.{1,18}[（(]英语[：:]', text)
+            paragraphs = [line.strip() for line in text.splitlines() if len(line.strip()) > 32]
+            editorial = re.search(r'记者|研究人员|研究团队|研究发现|博物馆|历史上|考古|据报道|文学史|研究表明|科学家|艺术史|诗人|作家|原理|过程|结构|现象|成分|技术|方法|特点|主要原因|自然|文化|教育|历史|植物|动物|科学|实验|理论|物理|化学', text)
+            footer = re.search(r'其他文章|来[源自][:：].{0,20}网|喵星人|进考场|草坪、|地址[:：]|培训机构|代理商|总代理|面试人员|助学金|有效期[:：]|推荐阅读|相关阅读|关注我们|未经.{0,4}授权|镜像|收藏夹|价值判断|机构地址|可邮寄|我们的工厂|由上式可见|相关文章|其他文章', text)
+            return (editorial and not footer and not catalogue.search(text) and len(definitions) < 2
+                    and len({line[:32] for line in paragraphs}) == len(paragraphs))
+        support['general'] = [r for r in support['general'] if standalone(r['text'])]
+        support['general'] = [r for r in support['general']
+                              if not promo.search(r['text']) and not web_noise.search(r['text'])]
+        needed = 1150000 - size(support['general'])
+        if needed > 0:
+            def clean_article(row):
+                text = online_web(row)
+                if text and standalone(text) and not promo.search(text) and not web_noise.search(text) and qualified_support({'category':'general','text':text}):
+                    return text
+            support['general'].extend(support_pool(raw_web,'general',tokenizer,eos,guard,needed,cfg['seed'],
+                sha256(raw_web),rejected,cleaner=clean_article))
     support['stage'].sort(key=lambda row: not bool(STAGE_FINAL_CUE.search(row['text'][-110:])))
     capacity = {k: size(v) for k, v in {**sources, **support}.items()}
     tolerance = cfg['mix_tolerance']
-    limit = min(TARGET_TOKENS, int(sum(capacity_online.values())/online_fraction),
-                int((capacity['stage']-cfg['sequence_length'])/(cfg['mix']['stage']-tolerance)),
-                *(int(capacity[k]/cfg['mix'][k]) for k in ('dialogue', 'general')))
+    limit = min(target_tokens, cfg['max_tokens'], int(sum(capacity_online.values())/online_fraction),
+                int((capacity['stage']-cfg['sequence_length'])/max(.001,cfg['mix']['stage']-tolerance)),
+                int(capacity['dialogue']/cfg['mix']['dialogue']),
+                int(capacity['general']/(cfg['mix']['general'] - (tolerance if args.labeled_only else 0))))
     print('Clean candidates', capacity, 'feasible total', limit, flush=True)
-    if limit < MIN_TOKENS:
+    if limit < min_train_tokens:
         raise ValueError(f'Insufficient clean tokens at the fixed proportions: {capacity}')
-    # Fill the higher-provenance and shorter sources first. CFun supplies the balance.
+    # Fill the configured online budget before sampling the support pools.
     selected_online = {}
-    remaining = math.floor(limit*online_fraction)
-    for kind, pool in sources.items():
-        budget = remaining if kind == 'cfun' else min(remaining, math.floor(limit*.073))
-        selected_online[kind] = take_budget(pool, budget)
-        remaining -= size(selected_online[kind])
+    online_budget = math.floor(limit*online_fraction)
+    if args.labeled_only:
+        tseng_budget = min(online_budget, size(sources['tseng']))
+        selected_online['ccl'] = take_budget(sources['ccl'], online_budget-tseng_budget)
+        selected_online['tseng'] = take_budget(sources['tseng'], tseng_budget)
+    else:
+        remaining = online_budget
+        for kind, pool in sources.items():
+            budget = remaining if kind == 'cfun' else min(remaining, math.floor(limit*.073))
+            selected_online[kind] = take_budget(pool, budget)
+            remaining -= size(selected_online[kind])
     stage_budget = math.floor(limit*cfg['mix']['stage'])
+    if args.labeled_only:
+        support['stage'].sort(key=lambda row: len(row['ids']))
+        stage_budget = max(stage_budget, size(support['stage'][:50]))
     stage = take_budget(support['stage'], stage_budget)
-    dialogue_budget = math.floor(limit*cfg['mix']['dialogue']) + stage_budget - size(stage)
+    dialogue_budget = math.floor(limit*cfg['mix']['dialogue']) + math.floor(limit*cfg['mix']['stage']) - size(stage)
+    if args.labeled_only:
+        dialogue_budget += max(0, math.floor(limit*cfg['mix']['general']) - capacity['general'])
     selected = {'stage': stage, 'dialogue': take_budget(support['dialogue'], dialogue_budget),
                 'general': take_budget(support['general'], math.floor(limit*cfg['mix']['general']))}
     selected['online'] = [row for v in selected_online.values() for row in v]
@@ -249,9 +372,13 @@ def prepare(args):
     lengths = [len(b) for b in packed_blocks(train, cfg['sequence_length'])]
     total = sum(lengths)
     print('Proposed packed tokens', total, 'mix', mix, flush=True)
-    if (total < MIN_TOKENS or total != sum(mix.values())
+    if (total < min_train_tokens or total > cfg['max_tokens'] or total != sum(mix.values())
             or any(abs(mix[k]/total-w) > cfg['mix_tolerance'] for k,w in cfg['mix'].items())):
         raise ValueError(f'Insufficient token mix: {mix}')
+    for group, count in cfg['data_review_groups'].items():
+        available = selected_online[group] if group in selected_online else selected[group]
+        if len(available) < count:
+            raise ValueError(f'{group} has {len(available)} documents; review requires {count}')
     samples = list(audit_samples(selected, cfg))
     output.mkdir(parents=True)
     for name in ('domain_val.jsonl', 'domain_test.jsonl', 'general_val.jsonl',
@@ -266,6 +393,9 @@ def prepare(args):
         'annotated_sha256': {f.name: sha256(f) for f in sorted(annotated.iterdir()) if f.is_file()}
             if annotated else None,
         'reviewed_cfun_sha256': sha256(args.reviewed_cfun) if args.reviewed_cfun else None,
+        'source_extension_revisions': cfg.get('source_extension_revisions'),
+        'source_extension_sha256': cfg.get('source_extension_sha256'),
+        'ccl_scored_sha256': sha256(scored/'ccl-vetted.jsonl'),
         'stage_archive_manifest_sha256': sha256(stage_archive/'manifest.json'),
         'evaluation_parent_sha256': sha256(previous/'manifest.json')})
     write_json(output/'config.json', cfg)
@@ -280,11 +410,17 @@ def main():
     for key in ('processed', 'previous', 'scored', 'output', 'tokenizer', 'c3', 'chime'):
         parser.add_argument('--'+key, required=True)
     parser.add_argument('--standup', help='Normalized and screened stand-up transcript JSONL')
-    parser.add_argument('--annotated', help='Pinned Tseng corpus directory for the 15 percent online mix')
+    parser.add_argument('--config', help='Pinned protocol config for a named compact variant')
+    parser.add_argument('--labeled-only', action='store_true')
+    parser.add_argument('--annotated', help='Pinned Tseng source directory')
     parser.add_argument('--reviewed-cfun', help='JSONL with individual CFunSet review decisions')
-    parser.add_argument('--review-seed', type=int, default=20261207)
+    parser.add_argument('--review-seed', type=int)
     args = parser.parse_args()
-    if args.annotated and not args.reviewed_cfun:
+    if args.labeled_only and not args.annotated:
+        parser.error('--labeled-only requires --annotated')
+    if args.labeled_only and not args.config:
+        parser.error('--labeled-only requires --config')
+    if args.annotated and not args.reviewed_cfun and not args.labeled_only:
         parser.error('--annotated requires --reviewed-cfun')
     prepare(args)
 
