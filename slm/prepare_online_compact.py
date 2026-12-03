@@ -17,7 +17,7 @@ from .protocol import normalized, read_json, sha256, verify_manifest, write_json
 MIN_TOKENS = 3_000_000
 MAX_TOKENS = 4_000_000
 TARGET_TOKENS = 3_050_000
-ONLINE_ORDER = ('ccl', 'ruozhiba', 'cfun')
+ONLINE_ORDER = ('ccl', 'cfun')
 BAD_HUMOR = re.compile(
     r'_x[0-9a-f]{4}_|&[a-z]+;|楼主|进群|未完待续|续更|持续连载|特别授权|转载|译文|[好求要]种子|'
     r'性交|自慰|乱伦|约炮|嫖娼|出轨|奸尸|乱搞|黄片|充气娃娃|全裸|失足女|生殖器|开房|一夜情|'
@@ -51,17 +51,12 @@ STAGE_PERFORMANCE = re.compile(
 )
 TALK_NOISE = re.compile(r'这里有图|发个图|微博正文|复制链接|回复楼主|抄袭|广告|让你妈|刷礼物|'
                         r'有没有人认识|详情请|楼上|住址|身份证|转出去|站姐|未经允许')
+JOKE_NOISE = re.compile(r'女更衣室|偷拍|看裙底|裙底|愿意陪我上床|夜总会|干女儿|父子洗澡|'
+                        r'鸡巴|一坨屎|毓婷|我老二|走光|菊花一紧|神经病|阳痿|我tmd|我来水一下', re.I)
 
 
 def online_text(row):
     text = row['text'].strip()
-    first, sep, detail = text.partition('\n')
-    if row['source'] == 'ruozhiba' and sep:
-        key = normalized(detail)
-        if not key:
-            text = first
-        elif key.startswith(normalized(first)):
-            text = detail
     text = re.sub(r'^(?:天天开心天天笑\s*)?(?:#(?:笑话|段子)#\s*)+', '', text)
     if BAD_HUMOR.search(text) or '完整版' in text or len(normalized(text)) < 12:
         return None
@@ -69,6 +64,11 @@ def online_text(row):
         return None
     if row['source'] in ('ccl', 'cfun'):
         if len(normalized(text)) < 30 or re.search(r'(?:接下来|请听下回|问他|只见他|说了句|你猜怎么着)[。！?？…]*$', text):
+            return None
+    if row['source'] == 'cfun':
+        if JOKE_NOISE.search(text) or len(re.findall(r'[\u3400-\u9fff]', text)) < .62 * len(text):
+            return None
+        if not re.search(r'[。！!？?][”’」』）)]*$', text):
             return None
     return text
 
@@ -177,8 +177,7 @@ def prepare(args):
     selected_online = {}
     remaining = math.floor(limit*.25)
     for kind, pool in sources.items():
-        quota = .05 if kind == 'ruozhiba' else .07
-        budget = remaining if kind == 'cfun' else min(remaining, math.floor(limit*quota))
+        budget = remaining if kind == 'cfun' else min(remaining, math.floor(limit*.073))
         selected_online[kind] = take_budget(pool, budget)
         remaining -= size(selected_online[kind])
     stage_budget = math.floor(limit*cfg['mix']['stage'])
