@@ -120,3 +120,7 @@ python -m slm.execute --config "$CFG" --window "$WINDOW" --model "$MODEL" --data
 ```
 
 预检会核对分词、245 步总更新数、20 步 LoRA 运行、保存重载和预算。前一步通过后再执行下一步。正式日志 `metrics.jsonl` 记录每步进入更新前的学习率，按第 40、80、120、160、200、240、245 步的领域和通用 NLL 与第二轮对照。云端总窗口 60 分钟，正式训练含验证上限 25 分钟，预留至少 20 分钟做最终评测和备份。核验本机归档后关闭云端实例。
+
+## 网络幽默版 Mid-train
+
+见[网络幽默版方案](MIDTRAIN_ONLINE_PLAN.md)。源数据文件名、修订和 SHA256 固定在 `configs/midtrain_online.json`，按 `python -m slm.prepare_online --help` 指定本机输入。每组固定抽样，由 `slm.review_round4` 根据逐条复核决定能否封包。当前候选包的质量报告为 `not_passed`，本轮止于本机准备。

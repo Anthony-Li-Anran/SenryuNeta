@@ -29,25 +29,39 @@ class OverlapIndex:
         self.postings = defaultdict(list)
         self.exact = set()
 
+    def _prefix(self, terms):
+        prefix_size = len(terms) - math.ceil(Fraction(len(terms) * self.numerator,
+                                                      self.denominator)) + 1
+        return sorted(terms)[:prefix_size]
+
+    def _overlaps(self, terms, prefix):
+        matches = {i for term in prefix for i in self.postings.get(term, ())}
+        for i in matches:
+            prior = self.documents[i]
+            if (min(len(terms), len(prior)) * self.denominator
+                    < max(len(terms), len(prior)) * self.numerator):
+                continue
+            overlap = len(terms & prior)
+            union = len(terms) + len(prior) - overlap
+            if overlap * self.denominator >= union * self.numerator:
+                return True
+        return False
+
+    def contains(self, text):
+        key = normalized(text)
+        if key in self.exact:
+            return True
+        terms = shingles(key)
+        return self._overlaps(terms, self._prefix(terms))
+
     def add(self, text, *, reference=False):
         key = normalized(text)
         if key in self.exact:
             return False
         terms = shingles(key)
-        prefix_size = len(terms) - math.ceil(Fraction(len(terms) * self.numerator,
-                                                      self.denominator)) + 1
-        prefix = sorted(terms)[:prefix_size]
-        if not reference:
-            matches = {i for term in prefix for i in self.postings.get(term, ())}
-            for i in matches:
-                prior = self.documents[i]
-                if (min(len(terms), len(prior)) * self.denominator
-                        < max(len(terms), len(prior)) * self.numerator):
-                    continue
-                overlap = len(terms & prior)
-                union = len(terms) + len(prior) - overlap
-                if overlap * self.denominator >= union * self.numerator:
-                    return False
+        prefix = self._prefix(terms)
+        if not reference and self._overlaps(terms, prefix):
+            return False
         i = len(self.documents)
         self.documents.append(terms)
         self.exact.add(key)

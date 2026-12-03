@@ -7,19 +7,21 @@ from .protocol import read_json, write_json, verify_manifest, sha256, check_dead
 from .train import rows
 
 
-def improvement_interval(base, adapted, seed=42, repetitions=1000, stratified=False):
+def improvement_interval(base, adapted, seed=42, repetitions=1000, stratified=False, stratum_key=None):
     import numpy as np
     a, b = base['documents'], adapted['documents']
 
+    key = stratum_key or ('length_stratum' if stratified else None)
+
     def identity(row):
-        return (row['source_id'], row['tokens'], row.get('group_id'), row.get('length_stratum'))
+        return (row['source_id'], row['tokens'], row.get('group_id'), row.get(key))
 
     if not a or list(map(identity, a)) != list(map(identity, b)):
         raise ValueError('Paired evaluation documents differ')
     groups = {}
     for left, right in zip(a, b):
         group = left.get('group_id', left['source_id'])
-        stratum = left['length_stratum'] if stratified else ''
+        stratum = left[key] if key else ''
         totals = groups.setdefault(group, [stratum, 0., 0.])
         if totals[0] != stratum:
             raise ValueError('A document group crosses bootstrap strata')
@@ -91,7 +93,10 @@ def run(args):
         tokenizer=AutoTokenizer.from_pretrained(run['model'],local_files_only=True)
         checkpoint=read_json(out/'summary.json')['checkpoint']
         model=PeftModel.from_pretrained(load_model(run['model']),out/checkpoint)
-        docs={k:rows(data/(k+'_test.jsonl')) for k in ['domain','general']}
+        names = ['domain', 'general']
+        if 'stage_test.jsonl' in m['files']:
+            names.append('stage')
+        docs={k:rows(data/(k+'_test.jsonl')) for k in names}
         bench=read_json(data/'benchmarks.json')
         results={}
         for name in ['base','adapted']:
@@ -106,7 +111,8 @@ def run(args):
         g=(a['nll']['general']['nll']-b['nll']['general']['nll'])/b['nll']['general']['nll']
         repetitions = c.get('bootstrap_repetitions', 1000)
         ci = improvement_interval(b['nll']['domain'], a['nll']['domain'], c['seed'],
-                                  repetitions, stratified='domain_short_documents' in c)
+                                  repetitions, stratified='domain_short_documents' in c,
+                                  stratum_key=c.get('domain_stratum_key'))
         general_improvement_ci = improvement_interval(b['nll']['general'], a['nll']['general'],
                                                        c['seed'], repetitions)
         general_ci = [-general_improvement_ci[1], -general_improvement_ci[0]]
@@ -116,10 +122,20 @@ def run(args):
                    for k,metric in [('cmmlu','accuracy'),('humorwb','macro_f1')]}
         check_deadline(deadline)
         checks = acceptance_checks(c, r, g, ci, general_ci, drops)
+        diagnostics = {}
+        if 'stage' in docs:
+            left, right = b['nll']['stage'], a['nll']['stage']
+            diagnostics['stage_improvement'] = (left['nll'] - right['nll']) / left['nll']
+            diagnostics['stage_improvement_ci95'] = improvement_interval(left, right, c['seed'], repetitions,
+                                                                          stratified=True)
+        if 'chime' in bench:
+            left, right = b['benchmarks']['chime'], a['benchmarks']['chime']
+            diagnostics['chime_accuracy'] = {'base': left['accuracy'], 'adapted': right['accuracy'],
+                                            'change_ci95': benchmark_interval(left, right, 'accuracy', c['seed'])}
         write_json(out/'acceptance.json',{'status':'passed' if all(checks.values()) else 'not_passed',
             'domain_improvement':r,'general_degradation':g,'domain_improvement_ci95':ci,
             'general_degradation_ci95':general_ci,'checks':checks,
-            'benchmark_drops':drops,'benchmark_change_ci95':intervals,
+            'benchmark_drops':drops,'benchmark_change_ci95':intervals, 'diagnostics': diagnostics,
             'note':'Project thresholds; no claim of official full-benchmark scores'})
     except Exception as exc:
         write_json(out/'acceptance.json',{'status':'fault','error':repr(exc),

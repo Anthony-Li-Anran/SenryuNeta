@@ -123,3 +123,20 @@ def verify_manifest(directory):
         if sha256(directory / filename) != digest:
             raise ValueError(f'Artifact changed: {filename}')
     return m
+
+
+def require_data_review(directory, manifest):
+    config = manifest['config']
+    if not config.get('require_data_quality_review'):
+        return
+    if 'quality_review.json' not in manifest['files']:
+        raise ValueError('Frozen data requires a completed quality review')
+    report = read_json(Path(directory) / 'quality_review.json')
+    minimum = config['data_review_minimum']
+    groups = config.get('data_review_groups')
+    expected = groups or ('stage', 'long_stage', 'dialogue', 'general')
+    if (report['status'] != 'passed'
+            or report['sample_sha256'] != manifest['files']['review_samples.jsonl']
+            or any(report['groups'][group]['rate'] < minimum for group in expected)
+            or (groups and any(report['groups'][group]['reviewed'] != count for group, count in groups.items()))):
+        raise ValueError('Data quality review did not meet the approved minimum')

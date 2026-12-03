@@ -4,6 +4,7 @@ import time
 import torch
 import torch.nn.functional as F
 from .protocol import check_deadline
+from .packing import packed_blocks
 
 
 def load_model(path, trainable=True):
@@ -17,18 +18,6 @@ def add_lora(model, c):
     return get_peft_model(model, LoraConfig(task_type='CAUSAL_LM',
         r=c['lora_rank'], lora_alpha=c['lora_alpha'], lora_dropout=c['lora_dropout'],
         target_modules=['q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj']))
-
-
-def packed_blocks(documents, length):
-    # EOS is in each document. Retain the final short block; no second epoch.
-    buffer = []
-    for doc in documents:
-        buffer.extend(doc['ids'])
-        while len(buffer) >= length:
-            yield buffer[:length]
-            buffer = buffer[length:]
-    if len(buffer) > 1:
-        yield buffer
 
 
 @torch.inference_mode()
@@ -52,7 +41,7 @@ def evaluate_documents(model, documents, length, deadline=float('inf')):
             if not count or not math.isfinite(total):
                 raise ValueError('Invalid evaluation document/loss')
             results.append({'source_id':doc['source_id'], 'loss_sum':total, 'tokens':count,
-                            **{key:doc[key] for key in ('group_id','length_stratum') if key in doc}})
+                            **{key:doc[key] for key in ('group_id','length_stratum','source_stratum') if key in doc}})
         nll=sum(x['loss_sum'] for x in results)/sum(x['tokens'] for x in results)
         return {'nll':nll,'ppl':math.exp(nll),'documents':results}
     finally:

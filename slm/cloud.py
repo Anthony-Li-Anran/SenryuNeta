@@ -4,7 +4,7 @@ import math
 import random
 import time
 from pathlib import Path
-from .protocol import read_json,write_json,sha256,verify_manifest,check_deadline
+from .protocol import read_json,write_json,sha256,verify_manifest,check_deadline,require_data_review
 
 
 def estimate_training_seconds(config, train_tokens, throughput, validation_tokens, eval_rate):
@@ -54,6 +54,7 @@ def preflight(args):
     c=read_json(args.config);w=read_json(args.window);data=Path(args.data)
     m=verify_manifest(data)
     if m['config']!=c:raise ValueError('Config differs from data manifest')
+    require_data_review(data, m)
     download=read_json(Path(args.model)/'download_manifest.json')
     if download['model']!=c['model'] or download['revision']!=c['revision']:
         raise ValueError('Wrong base model/revision')
@@ -69,7 +70,10 @@ def preflight(args):
             raise RuntimeError('BF16 CUDA required')
         tokenizer=AutoTokenizer.from_pretrained(args.model,local_files_only=True)
         split_tokens = {}
-        for split in ['train','domain_val','domain_test','general_val','general_test']:
+        splits = ['train','domain_val','domain_test','general_val','general_test']
+        if 'stage_test.jsonl' in m['files']:
+            splits.append('stage_test')
+        for split in splits:
             split_tokens[split] = 0
             for row in rows(data/(split+'.jsonl')):
                 check_deadline(deadline)
@@ -77,7 +81,7 @@ def preflight(args):
                 expected=tokenizer.encode(row['text'].strip(),add_special_tokens=False)+[tokenizer.eos_token_id]
                 actual=row['ids']
                 if split=='train':correct=expected==actual
-                elif split.startswith('domain'):correct=expected[-len(actual):]==actual
+                elif split.startswith('domain') or split == 'stage_test':correct=expected[-len(actual):]==actual
                 else:correct=(expected==actual or expected[:len(actual)-1]+[tokenizer.eos_token_id]==actual)
                 if not correct:raise ValueError('Prepared token IDs differ from official base tokenizer')
                 split_tokens[split] += len(actual)
@@ -100,12 +104,12 @@ def preflight(args):
         needed=20*c['accumulation_steps']
         if len(blocks)<needed:raise ValueError('Not enough unique blocks for 20-step smoke')
         updates = math.ceil(len(blocks) / c['accumulation_steps'])
-        if updates != c.get('expected_optimizer_steps', updates):
+        if updates != m.get('optimizer_steps', c.get('expected_optimizer_steps', updates)):
             raise ValueError('Packed data does not match the frozen optimizer step count')
         scheduler = None
         if c.get('scheduler') == 'wsd':
             warmup = math.ceil(updates * c['warmup_ratio'])
-            scheduler = make_scheduler(optimizer, c, warmup, updates)
+            scheduler = make_scheduler(optimizer, c, c.get('smoke_warmup_steps', warmup), updates)
         train_start=time.time();seen=0
         for i in range(20):
             group=blocks[i*c['accumulation_steps']:(i+1)*c['accumulation_steps']]
@@ -116,7 +120,7 @@ def preflight(args):
             seen+=sum(map(len,group))
             print({'smoke_step':i+1,'loss':loss,'learning_rate':learning_rate},flush=True)
         torch.cuda.synchronize();throughput=seen/(time.time()-train_start)
-        sample=rows(data/'domain_val.jsonl')[:4]
+        sample=sorted(rows(data/'domain_val.jsonl'), key=lambda row: len(row['ids']), reverse=True)[:4]
         before=evaluate_documents(model,sample,c['sequence_length'],deadline)['nll']
         model.save_pretrained(out/'smoke_adapter')
         del optimizer,model
@@ -138,7 +142,7 @@ def preflight(args):
         eval_start=time.time();score_questions(model,tokenizer,probes,deadline)
         questions_per_second=10/(time.time()-eval_start)
         # Conservative estimates; actual final evaluation remains deadline bounded.
-        test_tokens = split_tokens['domain_test'] + split_tokens['general_test']
+        test_tokens = sum(tokens for split, tokens in split_tokens.items() if split.endswith('_test'))
         final_estimate=1.5*2*(test_tokens/eval_rate + sum(map(len,bench.values()))/questions_per_second)
         if final_estimate>c['reserve_seconds']-180:
             raise ValueError(f'Estimated final evaluation {final_estimate:.0f}s exceeds reserve; discuss protocol/budget')

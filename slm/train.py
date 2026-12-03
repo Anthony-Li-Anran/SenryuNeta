@@ -5,7 +5,8 @@ import math
 import random
 import time
 from pathlib import Path
-from .protocol import read_json, write_json, sha256, verify_manifest, StopPolicy, check_deadline
+from .protocol import (read_json, write_json, sha256, verify_manifest, StopPolicy,
+                       check_deadline, require_data_review)
 
 
 def rows(path):
@@ -20,7 +21,8 @@ def make_scheduler(optimizer, config, warmup_steps, total_steps):
     if name == 'cosine':
         return get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
     if name == 'wsd':
-        decay_steps = config['wsd_decay_steps']
+        decay_steps = (config['wsd_decay_steps'] if 'wsd_decay_steps' in config
+                       else math.ceil(total_steps * config['wsd_decay_ratio']))
         stable_steps = total_steps - warmup_steps - decay_steps
         if decay_steps <= 0 or stable_steps <= 0:
             raise ValueError('WSD requires positive stable and decay phases')
@@ -38,6 +40,7 @@ def run(args):
     manifest = verify_manifest(data)
     if manifest['config'] != c:
         raise ValueError('Preparation and training configs differ')
+    require_data_review(data, manifest)
     window = read_json(args.window)
     stage_deadline = min(window['started_at']+c['stage_seconds'],window['deadline'])
     train_deadline = min(time.time()+c['training_seconds'],stage_deadline-c['reserve_seconds'])
@@ -75,7 +78,7 @@ def run(args):
         optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                       lr=c['learning_rate'],weight_decay=c['weight_decay'])
         nsteps = math.ceil(len(blocks)/c['accumulation_steps'])
-        if nsteps != c.get('expected_optimizer_steps', nsteps):
+        if nsteps != manifest.get('optimizer_steps', c.get('expected_optimizer_steps', nsteps)):
             raise ValueError('Packed data does not match the frozen optimizer step count')
         warmup = math.ceil(nsteps*c['warmup_ratio'])
         scheduler = make_scheduler(optimizer, c, warmup, nsteps)
