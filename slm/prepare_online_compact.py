@@ -35,7 +35,8 @@ WEB_QUALITY = re.compile(
     r'我们的产品|我们的服务|行业领导者|市场占有率|投标|承包|专业团队|客户满意|微信公众号|关注.*公众号|'
     r'品牌优势|全国供货|点击购买|咨询电话|注册商标|电子邮件列表|信赖|止咳|服用|治疗功效|中药材性味|'
     r'筛分机|变频器|空压机|色谱仪|剂量|本品|维护保养|相关阅读|本文标题|原文地址|本文仅供|'
-    r'人民网讯|记者获悉|[本北南]报讯|声明[:：]|联系作者|[一二三四]、新闻动态|网讯[:：]|[a-z]+[0-9]{4,}',
+    r'人民网讯|记者获悉|[本北南]报讯|声明[:：]|联系作者|[一二三四]、新闻动态|网讯[:：]|[a-z]+[0-9]{4,}|'
+    r'您正在浏览|首页新闻动态|上图|下图|共同撰文',
     re.IGNORECASE,
 )
 STAGE_BAD_END = re.compile(r'这就说到|话还没说完|话说回来|接下来|下面开始|您听我说|怎么回事[?？]?|'
@@ -45,6 +46,9 @@ STAGE_CLOSE = re.compile(r'去你的|啥玩意|去一边|哎哟|哎呦|包袱|�
                          r'胡说|得了吧|哪有|好一个|笑声')
 STAGE_CONTEXT_NOISE = re.compile(r'表彰晚会|公司年会|优秀员工|品牌宣传|企业宣传|世博会|耶稣|圣诞|'
                                  r'剧本简介|剧情简介|剧本原创|征稿|伟哥|菊花一紧|上吊')
+STAGE_OPEN_END = re.compile(r'过来一下|听我说|举个例子|先给您|我告诉你|给您说说|'
+                            r'形影不离|再说一个|这就开始|拿.{0,8}小时候来说')
+STAGE_FINAL_CUE = re.compile(r'去你的|下台|鞠躬|再见|不像话|得了吧|嗐[！!]|咳[！!]|去一边')
 STAGE_PERFORMANCE = re.compile(
     r'马三立|侯宝林|刘宝瑞|马志明|马季|姜昆|唐杰忠|李文华|冯巩|牛群|郭德纲|于谦|'
     r'岳云鹏|孙越|赵本山|范伟|宋丹丹|陈佩斯|朱时茂|蔡明|郭达|黄宏|沈腾|贾玲|'
@@ -86,6 +90,7 @@ def qualified_support(row):
         title = row.get('origin_title', '')
         ending = text.rstrip().rstrip('”\"）)')
         return (ending.endswith(('。', '！', '!')) and not STAGE_BAD_END.search(ending[-45:])
+                and not STAGE_OPEN_END.search(ending[-55:])
                 and not STAGE_CONTEXT_NOISE.search(title + '\n' + text)
                 and (STAGE_PERFORMANCE.search(title) or STAGE_CLOSE.search(ending[-190:]))
                 and not BAD_HUMOR.search(text))
@@ -215,10 +220,11 @@ def prepare(args):
             rejected[f'{kind}_{reason}'] += 1
             continue
         support[kind].append(row)
+    support['stage'].sort(key=lambda row: not bool(STAGE_FINAL_CUE.search(row['text'][-110:])))
     capacity = {k: size(v) for k, v in {**sources, **support}.items()}
     tolerance = cfg['mix_tolerance']
     limit = min(TARGET_TOKENS, int(sum(capacity_online.values())/online_fraction),
-                int(capacity['stage']/(cfg['mix']['stage']-tolerance)),
+                int((capacity['stage']-cfg['sequence_length'])/(cfg['mix']['stage']-tolerance)),
                 *(int(capacity[k]/cfg['mix'][k]) for k in ('dialogue', 'general')))
     print('Clean candidates', capacity, 'feasible total', limit, flush=True)
     if limit < MIN_TOKENS:
