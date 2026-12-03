@@ -17,7 +17,7 @@ from .protocol import normalized, read_json, sha256, verify_manifest, write_json
 MIN_TOKENS = 3_000_000
 MAX_TOKENS = 4_000_000
 TARGET_TOKENS = 3_050_000
-ONLINE_ORDER = ('standup', 'ccl', 'ruozhiba', 'cfun')
+ONLINE_ORDER = ('ccl', 'ruozhiba', 'cfun')
 BAD_HUMOR = re.compile(
     r'_x[0-9a-f]{4}_|&[a-z]+;|楼主|进群|未完待续|续更|持续连载|特别授权|转载|译文|[好求要]种子|'
     r'性交|自慰|乱伦|约炮|嫖娼|出轨|奸尸|乱搞|黄片|充气娃娃|全裸|失足女|生殖器|开房|一夜情|'
@@ -41,7 +41,9 @@ STAGE_BAD_END = re.compile(r'这就说到|话还没说完|话说回来|接下来
                            r'我给您讲|请您听我|没说完|再给您|我来给|你们快来看|是吗[?？。]?|不知道[?？。]?|'
                            r'说一下[?？。]?|给大家介绍|还真不知道|咱们接着')
 STAGE_CLOSE = re.compile(r'去你的|啥玩意|去一边|哎哟|哎呦|包袱|下台|鞠躬|谢谢大家|哈哈|好家伙|'
-                         r'胡说|得了吧|哪有|好一个|笑声|[!！]$')
+                         r'胡说|得了吧|哪有|好一个|笑声')
+STAGE_CONTEXT_NOISE = re.compile(r'表彰晚会|公司年会|优秀员工|品牌宣传|企业宣传|世博会|耶稣|圣诞|'
+                                 r'剧本简介|剧情简介|剧本原创|征稿|伟哥|菊花一紧|上吊')
 STAGE_PERFORMANCE = re.compile(
     r'马三立|侯宝林|刘宝瑞|马志明|马季|姜昆|唐杰忠|李文华|冯巩|牛群|郭德纲|于谦|'
     r'岳云鹏|孙越|赵本山|范伟|宋丹丹|陈佩斯|朱时茂|蔡明|郭达|黄宏|沈腾|贾玲|'
@@ -63,6 +65,8 @@ def online_text(row):
     text = re.sub(r'^(?:天天开心天天笑\s*)?(?:#(?:笑话|段子)#\s*)+', '', text)
     if BAD_HUMOR.search(text) or '完整版' in text or len(normalized(text)) < 12:
         return None
+    if re.search(r'一坨屎|毓婷|菊花一紧|我老二|黑人兄弟|割草机杀死|^\d+[、.]|(?:^|\n)RT$', text):
+        return None
     if row['source'] in ('ccl', 'cfun'):
         if len(normalized(text)) < 30 or re.search(r'(?:接下来|请听下回|问他|只见他|说了句|你猜怎么着)[。！?？…]*$', text):
             return None
@@ -73,8 +77,10 @@ def qualified_support(row):
     text = row['text']
     if row['category'] == 'stage':
         title = row.get('origin_title', '')
-        performed = STAGE_PERFORMANCE.search(title) and text.rstrip().endswith(('。', '！', '!'))
-        return (not STAGE_BAD_END.search(text[-45:]) and (performed or STAGE_CLOSE.search(text[-190:]))
+        ending = text.rstrip().rstrip('”\"）)')
+        return (ending.endswith(('。', '！', '!')) and not STAGE_BAD_END.search(ending[-45:])
+                and not STAGE_CONTEXT_NOISE.search(title + '\n' + text)
+                and (STAGE_PERFORMANCE.search(title) or STAGE_CLOSE.search(ending[-190:]))
                 and not BAD_HUMOR.search(text))
     if row['category'] == 'dialogue':
         turns = text.splitlines()
@@ -88,7 +94,7 @@ def qualified_support(row):
 
 def collect_online(scored, standup, guard, tokenizer, eos, rejected, excluded):
     pools = {}
-    for group in ONLINE_ORDER:
+    for group in (('standup',) if standup else ()) + ONLINE_ORDER:
         path = standup if group == 'standup' else scored/(group+'-vetted.jsonl')
         src = sorted(records(path), key=lambda r: (-r['selection_score'], r['source_id']))
         accepted = []
@@ -141,7 +147,7 @@ def prepare(args):
     for path in Path(args.scored).parent.glob('*pilot-audit.json'):
         excluded.update(r['source_id'] for r in read_json(path)['decisions'] if not r['accepted'])
     rejected = Counter()
-    standup = Path(args.standup)
+    standup = Path(args.standup) if args.standup else None
     sources = collect_online(scored, standup, guard, tokenizer, eos, rejected, excluded)
     missing = set(ONLINE_ORDER) - sources.keys()
     if missing:
@@ -152,7 +158,7 @@ def prepare(args):
     archived_stage = (row for row in records(stage_archive/'train.jsonl') if row['category'] == 'stage')
     for row in chain(archived_stage, records(previous/'train.jsonl')):
         kind = row['category']
-        if kind not in support or not qualified_support(row):
+        if kind not in support or row['source_id'] in excluded or not qualified_support(row):
             continue
         reason = guard.claim(row['text'], family(row))
         if reason:
@@ -160,8 +166,10 @@ def prepare(args):
             continue
         support[kind].append(row)
     capacity = {k: size(v) for k, v in {**sources, **support}.items()}
+    tolerance = cfg['mix_tolerance']
     limit = min(TARGET_TOKENS, int(sum(size(v) for v in sources.values())/.25),
-                *(int(size(v)/cfg['mix'][k]) for k,v in support.items()))
+                int(capacity['stage']/(cfg['mix']['stage']-tolerance)),
+                *(int(capacity[k]/cfg['mix'][k]) for k in ('dialogue', 'general')))
     print('Clean candidates', capacity, 'feasible total', limit, flush=True)
     if limit < MIN_TOKENS:
         raise ValueError(f'Insufficient clean tokens at the fixed proportions: {capacity}')
@@ -169,10 +177,15 @@ def prepare(args):
     selected_online = {}
     remaining = math.floor(limit*.25)
     for kind, pool in sources.items():
-        budget = remaining if kind == 'cfun' else min(remaining, math.floor(limit*.07))
+        quota = .05 if kind == 'ruozhiba' else .07
+        budget = remaining if kind == 'cfun' else min(remaining, math.floor(limit*quota))
         selected_online[kind] = take_budget(pool, budget)
         remaining -= size(selected_online[kind])
-    selected = {k: take_budget(v, math.floor(limit*cfg['mix'][k])) for k,v in support.items()}
+    stage_budget = math.floor(limit*cfg['mix']['stage'])
+    stage = take_budget(support['stage'], stage_budget)
+    dialogue_budget = math.floor(limit*cfg['mix']['dialogue']) + stage_budget - size(stage)
+    selected = {'stage': stage, 'dialogue': take_budget(support['dialogue'], dialogue_budget),
+                'general': take_budget(support['general'], math.floor(limit*cfg['mix']['general']))}
     selected['online'] = [row for v in selected_online.values() for row in v]
     cfg['data_review_groups'] = {k: 50 for k in (*selected_online, *support)}
     mix = {k: size(v) for k,v in selected.items()}
@@ -194,7 +207,7 @@ def prepare(args):
     write_json(output/'data_audit.json', {'capacity': capacity, 'rejected': dict(rejected),
         'selected_online_tokens': {k: size(v) for k,v in selected_online.items()},
         'score_sha256': {f.name: sha256(f) for f in sorted(scored.glob('*-vetted.jsonl'))},
-        'standup_sha256': sha256(standup),
+        'standup_sha256': sha256(standup) if standup else None,
         'stage_archive_manifest_sha256': sha256(stage_archive/'manifest.json'),
         'evaluation_parent_sha256': sha256(previous/'manifest.json')})
     write_json(output/'config.json', cfg)
@@ -208,7 +221,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('processed', 'previous', 'scored', 'output', 'tokenizer', 'c3', 'chime'):
         parser.add_argument('--'+key, required=True)
-    parser.add_argument('--standup', required=True, help='Normalized and screened stand-up transcript JSONL')
+    parser.add_argument('--standup', help='Normalized and screened stand-up transcript JSONL')
     parser.add_argument('--review-seed', type=int, default=20261207)
     prepare(parser.parse_args())
 

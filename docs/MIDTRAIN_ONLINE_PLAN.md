@@ -42,4 +42,6 @@ B 站试筛完成。以原定 50 万 token 配额估算，在 5,000 条试筛中
 
 本机诊断包实际 3,049,942 token、373 次优化器更新。网络和通用留出集、旧舞台对照集及 benchmark 文件的哈希与上版一致。舞台组的 50 条固定样本已确认 7 条不合格，合格率上限 86%，问题包括被截断的对白、宣传和缺少收尾。检查提前结束，其余组未判定。失败记录已写入本机包，训练质量门槛已验证会拒绝它。
 
-现代脱口秀文字转写尚未取得。MCSD 的 DataverseNL 入口对当前网络返回拦截页。正式重建入口 `python -m slm.prepare_online_compact` 要求提供经过筛选的 `--standup` JSONL，至少包含 `source`、`source_id`、`text` 和 `selection_score`，其中 `source` 为 `standup`。 [MCSD 数据说明](https://research.rug.nl/en/datasets/mcsd-10-multimodal-chinese-sarcasm-dataset/)
+MCSD 的 DataverseNL 入口对当前网络返回拦截页。本轮暂缓加入现代脱口秀，由 CCL2019、弱智吧和 CFunSet 补齐网络幽默组。在已批准的配比误差内，舞台组不足的部分由日常对话补齐。后续如取得转写，可通过 `--standup` 输入筛选后的 JSONL。 [MCSD 数据说明](https://research.rug.nl/en/datasets/mcsd-10-multimodal-chinese-sarcasm-dataset/)
+
+重筛产出 3,049,972 token，实际占比为网络幽默 25.0%、舞台幽默 13.0%、日常对话 37.0%、通用中文 25.0%。评测文件哈希与上版一致。弱智吧组 50 条固定样本已确认 7 条不合格，合格率上限 86%，包括依赖缺失上下文、没有独立笑点和明显低俗的帖子。其余组未完成评定。本次准备以未达标结束，训练入口已验证会拒绝该包。
