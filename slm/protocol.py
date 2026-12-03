@@ -102,7 +102,8 @@ class StopPolicy:
             reason = 'general_degradation'
         elif self.c.get('stop_on_validation_target', True) and self.passed >= 2:
             reason = 'validation_target'
-        elif step >= self.c.get('min_plateau_step', 0) and self.plateau >= self.c['patience']:
+        elif (self.c.get('stop_on_plateau', True) and step >= self.c.get('min_plateau_step', 0)
+              and self.plateau >= self.c['patience']):
             reason = 'plateau'
         eligible = g <= self.c['general_degradation']
         if self.c.get('require_domain_validation_target', False):

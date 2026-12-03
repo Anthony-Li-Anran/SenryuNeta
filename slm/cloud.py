@@ -1,5 +1,6 @@
 """Explicit cloud preparation commands; never launches training implicitly."""
 import argparse
+import math
 import random
 import time
 from pathlib import Path
@@ -8,7 +9,6 @@ from .protocol import read_json,write_json,sha256,verify_manifest,check_deadline
 
 def estimate_training_seconds(config, train_tokens, throughput, validation_tokens, eval_rate):
     """Include baseline validation and every scheduled/final validation pass."""
-    import math
     blocks=math.ceil(train_tokens/config['sequence_length'])
     steps=math.ceil(blocks/config['accumulation_steps'])
     evaluations=steps//config['eval_steps']+int(steps%config['eval_steps']!=0)
@@ -50,7 +50,7 @@ def preflight(args):
     from peft import PeftModel
     from transformers import AutoTokenizer
     from .engine import load_model,add_lora,optimize_group,packed_blocks,evaluate_documents,score_questions
-    from .train import rows
+    from .train import make_scheduler, rows
     c=read_json(args.config);w=read_json(args.window);data=Path(args.data)
     m=verify_manifest(data)
     if m['config']!=c:raise ValueError('Config differs from data manifest')
@@ -99,12 +99,22 @@ def preflight(args):
         blocks=list(packed_blocks(rows(data/'train.jsonl'),c['sequence_length']))
         needed=20*c['accumulation_steps']
         if len(blocks)<needed:raise ValueError('Not enough unique blocks for 20-step smoke')
+        updates = math.ceil(len(blocks) / c['accumulation_steps'])
+        if updates != c.get('expected_optimizer_steps', updates):
+            raise ValueError('Packed data does not match the frozen optimizer step count')
+        scheduler = None
+        if c.get('scheduler') == 'wsd':
+            warmup = math.ceil(updates * c['warmup_ratio'])
+            scheduler = make_scheduler(optimizer, c, warmup, updates)
         train_start=time.time();seen=0
         for i in range(20):
             group=blocks[i*c['accumulation_steps']:(i+1)*c['accumulation_steps']]
+            learning_rate = optimizer.param_groups[0]['lr']
             loss=optimize_group(model,optimizer,group,deadline)
+            if scheduler is not None:
+                scheduler.step()
             seen+=sum(map(len,group))
-            print({'smoke_step':i+1,'loss':loss},flush=True)
+            print({'smoke_step':i+1,'loss':loss,'learning_rate':learning_rate},flush=True)
         torch.cuda.synchronize();throughput=seen/(time.time()-train_start)
         sample=rows(data/'domain_val.jsonl')[:4]
         before=evaluate_documents(model,sample,c['sequence_length'],deadline)['nll']

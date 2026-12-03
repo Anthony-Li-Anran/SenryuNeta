@@ -10,20 +10,24 @@ from unittest.mock import patch
 from .protocol import read_json, sha256, write_json, verify_manifest
 
 
-def run(retry=False):
+def run(retry=False, round3=False):
     import torch
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
     from .engine import add_lora, evaluate_documents, optimize_group
     from .evaluate import run as evaluate
     from .backup import backup
+    from .train import make_scheduler
 
     torch.set_num_threads(2)
     torch.manual_seed(42)
-    c = read_json('configs/midtrain_retry.json' if retry else 'configs/midtrain.json')
+    name = 'midtrain_round3' if round3 else 'midtrain_retry' if retry else 'midtrain'
+    c = read_json(f'configs/{name}.json')
     c.update(sequence_length=16, max_tokens=1000, accumulation_steps=2, eval_steps=1,
              lora_rank=4, lora_alpha=8, training_seconds=300, stage_seconds=600,
              reserve_seconds=30)
+    if round3:
+        c.update(wsd_decay_steps=2, expected_optimizer_steps=4)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         model_dir, data_dir, run_dir = root/'base', root/'data', root/'run'
@@ -57,9 +61,13 @@ def run(retry=False):
         base=AutoModelForCausalLM.from_pretrained(model_dir,local_files_only=True)
         model=add_lora(base,c)
         opt=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=.01)
+        scheduler = make_scheduler(opt, c, warmup_steps=1, total_steps=4) if round3 else None
         docs=[row(i) for i in range(4)]
         before=evaluate_documents(model,docs,16)['nll']
-        for _ in range(4): optimize_group(model,opt,[r['ids'] for r in docs[:2]])
+        for _ in range(4):
+            optimize_group(model,opt,[r['ids'] for r in docs[:2]])
+            if scheduler is not None:
+                scheduler.step()
         after=evaluate_documents(model,docs,16)['nll']
         if not after<before: raise AssertionError('CPU rehearsal did not train')
         model.save_pretrained(run_dir/'checkpoint-4')
@@ -89,5 +97,8 @@ def run(retry=False):
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--retry', action='store_true', help='Exercise the second-run acceptance rules')
-    run(parser.parse_args().retry)
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument('--retry', action='store_true', help='Exercise the second-run acceptance rules')
+    variant.add_argument('--round3', action='store_true', help='Exercise WSD and the third-run acceptance rules')
+    args = parser.parse_args()
+    run(retry=args.retry, round3=args.round3)

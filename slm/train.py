@@ -13,9 +13,25 @@ def rows(path):
         return [json.loads(line) for line in f]
 
 
+def make_scheduler(optimizer, config, warmup_steps, total_steps):
+    from transformers.optimization import get_cosine_schedule_with_warmup, get_wsd_schedule
+
+    name = config.get('scheduler', 'cosine')
+    if name == 'cosine':
+        return get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+    if name == 'wsd':
+        decay_steps = config['wsd_decay_steps']
+        stable_steps = total_steps - warmup_steps - decay_steps
+        if decay_steps <= 0 or stable_steps <= 0:
+            raise ValueError('WSD requires positive stable and decay phases')
+        return get_wsd_schedule(optimizer, num_warmup_steps=warmup_steps,
+                                num_stable_steps=stable_steps, num_decay_steps=decay_steps,
+                                warmup_type='linear', decay_type='cosine', min_lr_ratio=0.)
+    raise ValueError(f'Unknown learning rate scheduler: {name}')
+
+
 def run(args):
     import torch
-    from transformers import get_cosine_schedule_with_warmup
     from .engine import load_model, add_lora, packed_blocks, evaluate_documents, optimize_group
     c = read_json(args.config)
     data = Path(args.data)
@@ -59,14 +75,18 @@ def run(args):
         optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                       lr=c['learning_rate'],weight_decay=c['weight_decay'])
         nsteps = math.ceil(len(blocks)/c['accumulation_steps'])
+        if nsteps != c.get('expected_optimizer_steps', nsteps):
+            raise ValueError('Packed data does not match the frozen optimizer step count')
         warmup = math.ceil(nsteps*c['warmup_ratio'])
-        scheduler = get_cosine_schedule_with_warmup(optimizer,warmup,nsteps)
+        scheduler = make_scheduler(optimizer, c, warmup, nsteps)
         policy = StopPolicy(c,baseline['domain']['nll'],baseline['general']['nll'])
         for offset in range(0,len(blocks),c['accumulation_steps']):
             group = blocks[offset:offset+c['accumulation_steps']]
+            learning_rate = optimizer.param_groups[0]['lr']
             loss = optimize_group(model,optimizer,group,train_deadline)
             scheduler.step(); step += 1; seen += sum(map(len,group))
-            entry = {'step':step,'tokens':seen,'loss':loss,'elapsed_seconds':time.time()-started}
+            entry = {'step':step,'tokens':seen,'loss':loss,'learning_rate':learning_rate,
+                     'elapsed_seconds':time.time()-started}
             if step%c['eval_steps']==0 or step==nsteps:
                 metrics = {k:evaluate_documents(model,v,c['sequence_length'],train_deadline) for k,v in val.items()}
                 decision = policy.observe(metrics['domain']['nll'],metrics['general']['nll'],step)

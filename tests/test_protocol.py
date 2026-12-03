@@ -34,6 +34,15 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNone(policy.observe(1.9, 2.1, 40)['stop'])
         self.assertEqual(policy.observe(1.85, 2.1, 80)['stop'], 'general_degradation')
 
+    def test_round_three_covers_decay_unless_general_guard_fires(self):
+        policy = StopPolicy(read_json('configs/midtrain_round3.json'), 2., 2.)
+        for step in (40, 80, 120, 160, 200, 240):
+            decision = policy.observe(1.94, 2., step)
+            self.assertTrue(decision['eligible'])
+            self.assertIsNone(decision['stop'])
+        self.assertIsNone(policy.observe(1.93, 2.1, 244)['stop'])
+        self.assertEqual(policy.observe(1.92, 2.11, 245)['stop'], 'general_degradation')
+
     def test_prefix_overlap_detects_nonidentical_edits_near_the_front(self):
         index = OverlapIndex(0.8)
         text = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'

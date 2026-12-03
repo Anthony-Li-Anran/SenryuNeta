@@ -97,3 +97,26 @@ python -m slm.execute --config "$CFG" --window "$WINDOW" --model "$MODEL" --data
 ```
 
 逐项核对后执行，预检通过且训练估算仍在剩余窗口内才开训。阶段 75 分钟上限含开机准备、预检、训练、最终评测、归档和传输。正式训练含验证最多 30 分钟，训练前预留 20 分钟给最终评测与备份。达到通过条件或预算上限后，下载并核验归档，再关机。
+
+## 第三轮 Mid-train（WSD 对照）
+
+用 [第三轮方案](MIDTRAIN_ROUND3_PLAN.md) 里的固定配置。从第二轮数据目录生成第三轮目录，训练、验证、独立测试、benchmark 及审计文件逐字节复用。新的 manifest 绑定 WSD 配置和第二轮 manifest 的 SHA256。第二轮测试保持封存，第三轮只在有合格检查点时进行最终评测。
+
+```powershell
+python -m slm.prepare_round3 --source Data/processed/midtrain_retry --output Data/processed/midtrain_round3
+python -m slm.rehearsal --round3
+```
+
+校验第三轮数据压缩包的 SHA256，再解包到 `Data/processed/midtrain_round3`。可在原实例核验复用固定版本的 Base 和依赖环境。使用实际开机时间设置 `BOOT_EPOCH`，各路径单独记录。
+
+```bash
+CFG=configs/midtrain_round3.json
+WINDOW=artifacts/cloud_window_round3.json
+MODEL=artifacts/qwen3-4b-base
+DATA=Data/processed/midtrain_round3
+python -m slm.cloud start-window --config "$CFG" --output "$WINDOW" --started-at "$BOOT_EPOCH"
+python -m slm.cloud preflight --config "$CFG" --window "$WINDOW" --model "$MODEL" --data "$DATA" --output runs/preflight_round3
+python -m slm.execute --config "$CFG" --window "$WINDOW" --model "$MODEL" --data "$DATA" --readiness runs/preflight_round3/readiness.json --output runs/midtrain_round3 --backup artifacts/midtrain_round3_backup.tar.gz
+```
+
+预检会核对分词、245 步总更新数、20 步 LoRA 运行、保存重载和预算。前一步通过后再执行下一步。正式日志 `metrics.jsonl` 记录每步进入更新前的学习率，按第 40、80、120、160、200、240、245 步的领域和通用 NLL 与第二轮对照。云端总窗口 60 分钟，正式训练含验证上限 25 分钟，预留至少 20 分钟做最终评测和备份。核验本机归档后关闭云端实例。
