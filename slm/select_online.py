@@ -77,6 +77,13 @@ def sample_bili(path, count, seed=42):
 def unique_threads(path):
     seen = set()
     for kind, ident, raw_text in weak_forum_rows(path, 2):
+        title, sep, detail = raw_text.partition('\n')
+        if sep:
+            detail_key = normalized(detail)
+            if not detail_key:
+                raw_text = title
+            elif detail_key.startswith(normalized(title)):
+                raw_text = detail
         text = clean_post(raw_text)
         if text and ident not in seen:
             seen.add(ident)
@@ -133,6 +140,18 @@ def review_messages(text):
     return messages
 
 
+def bounded_batches(examples, batch_size):
+    batch = []
+    for example in examples:
+        padded_chars = (len(batch) + 1) * len(example['text'])
+        if batch and (len(batch) == batch_size or padded_chars > 6500):
+            yield batch
+            batch = []
+        batch.append(example)
+    if batch:
+        yield batch
+
+
 def score(args):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -169,8 +188,8 @@ def score(args):
         prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
         prefix_cache = model.model(input_ids=torch.tensor([prefix_ids], device='cuda'),
                                    use_cache=True).past_key_values
-        for offset in range(0, len(inputs), args.batch):
-            batch = inputs[offset:offset+args.batch]
+        scored = 0
+        for index, batch in enumerate(bounded_batches(inputs, args.batch)):
             messages = [review_messages(row['text']) for row in batch]
             text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                                  enable_thinking=False)
@@ -179,9 +198,10 @@ def score(args):
             probabilities = logits.softmax(-1)[:, 0].tolist()
             for row, probability in zip(batch, probabilities):
                 stream.write(json.dumps({**row, 'selection_score': probability}, ensure_ascii=False)+'\n')
-            if offset == 0 or (offset//args.batch) % 50 == 0:
+            scored += len(batch)
+            if index % 50 == 0:
                 stream.flush()
-                print('scored', min(offset+args.batch, len(inputs)), 'of', len(inputs),
+                print('scored', scored, 'of', len(inputs),
                       'seconds', round(time.monotonic()-started, 1), flush=True)
     partial.rename(output)
     print('Finished', len(inputs), 'seconds', round(time.monotonic()-started, 1), flush=True)
