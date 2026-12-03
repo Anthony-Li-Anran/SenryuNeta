@@ -89,7 +89,11 @@ def online_rows(raw, minimum_replies):
             text = original_joke(row)
             if text:
                 yield 'cfun', i, text
-    with (raw/SOURCE_FILES['ruozhiba']).open(encoding='utf-8-sig', newline='') as stream:
+    yield from weak_forum_rows(raw/SOURCE_FILES['ruozhiba'], minimum_replies)
+
+
+def weak_forum_rows(path, minimum_replies):
+    with Path(path).open(encoding='utf-8-sig', newline='') as stream:
         for row in csv.DictReader(stream):
             match = THREAD.fullmatch(urlsplit(row['href']).path)
             if match and row['num_reply'].isdigit() and int(row['num_reply']) >= minimum_replies:
