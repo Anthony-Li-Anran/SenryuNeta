@@ -1,5 +1,6 @@
 """Prepare a smaller online-humor Mid-train corpus for independent review."""
 import argparse
+import csv
 import math
 import random
 import re
@@ -53,10 +54,16 @@ TALK_NOISE = re.compile(r'这里有图|发个图|微博正文|复制链接|回�
                         r'有没有人认识|详情请|楼上|住址|身份证|转出去|站姐|未经允许')
 JOKE_NOISE = re.compile(r'女更衣室|偷拍|看裙底|裙底|愿意陪我上床|夜总会|干女儿|父子洗澡|'
                         r'鸡巴|一坨屎|毓婷|我老二|走光|菊花一紧|神经病|阳痿|我tmd|我来水一下', re.I)
+ANNOTATED_NOISE = re.compile(r'升職器|風塵女郎|翻雲覆雨|母豬|吃人部落|尿尿|你他媽|'
+                             r'把.{0,12}推下河|釘在牆|鎖在車後車箱|上吊')
 
 
 def online_text(row):
     text = row['text'].strip()
+    if row['source'] == 'tseng':
+        if ANNOTATED_NOISE.search(text):
+            return None
+        text = re.sub(r'[ \u3000]{3,}', '\n', text)
     text = re.sub(r'^(?:天天开心天天笑\s*)?(?:#(?:笑话|段子)#\s*)+', '', text)
     if BAD_HUMOR.search(text) or '完整版' in text or len(normalized(text)) < 12:
         return None
@@ -92,14 +99,40 @@ def qualified_support(row):
             and bool(online_web({'source': 'SkyPile', 'text': text})))
 
 
-def collect_online(scored, standup, guard, tokenizer, eos, rejected, excluded):
+def annotated_jokes(directory, guard):
+    def read(name):
+        with (directory/name).open(encoding='utf-8-sig', newline='') as stream:
+            yield from csv.DictReader(stream, delimiter='\t')
+
+    heldout = set()
+    for row in read('JokeHumorLevel_test.txt'):
+        heldout.add(row['ID'])
+        guard.add_holdout(row['Content'], {('group', 'tseng/'+row['ID'])})
+    labels = {row['ID']: row for row in read('JokeMotivation_train.txt')}
+    for row in read('JokeHumorLevel_train.txt'):
+        ident = row['ID']
+        if ident in heldout:
+            raise ValueError(f'Annotated source train/test ID overlap: {ident}')
+        motivation = labels.get(ident, {})
+        if row['HumorLevel'] not in ('4', '5') or motivation.get('Attack') != '0' or motivation.get('Taboo') != '0':
+            continue
+        yield {'source': 'tseng', 'source_id': 'tseng/'+ident, 'text': row['Content'],
+               'selection_score': 1.0 if row['HumorLevel'] == '5' else .95}
+
+
+def collect_online(scored, standup, annotated, reviewed_cfun, guard, tokenizer, eos, rejected, excluded):
     pools = {}
-    for group in (('standup',) if standup else ()) + ONLINE_ORDER:
+    annotated_rows = list(annotated_jokes(annotated, guard.additional_holdout)) if annotated else []
+    groups = (('standup',) if standup else ()) + ('ccl',) + (('tseng',) if annotated else ()) + ('cfun',)
+    for group in groups:
         path = standup if group == 'standup' else scored/(group+'-vetted.jsonl')
-        src = sorted(records(path), key=lambda r: (-r['selection_score'], r['source_id']))
+        rows = annotated_rows if group == 'tseng' else records(path)
+        src = sorted(rows, key=lambda r: (-r['selection_score'], r['source_id']))
         accepted = []
         for row in src:
             if row['source_id'] in excluded or row['selection_score'] < .9:
+                continue
+            if group == 'cfun' and reviewed_cfun is not None and row['source_id'] not in reviewed_cfun:
                 continue
             text = online_text(row)
             if not text:
@@ -126,6 +159,8 @@ def prepare(args):
     prior = verify_manifest(previous)
     cfg = {**prior['config'], 'max_tokens': MAX_TOKENS, 'min_train_tokens': MIN_TOKENS,
            'review_seed': args.review_seed}
+    if args.annotated:
+        cfg['mix'] = {'online': .15, 'stage': .15, 'dialogue': .40, 'general': .30}
     base = root/'midtrain_round3'
     if sha256(base/'manifest.json') != cfg['round3_manifest_sha256']:
         raise ValueError('Frozen evaluation ancestry changed')
@@ -148,10 +183,25 @@ def prepare(args):
         excluded.update(r['source_id'] for r in read_json(path)['decisions'] if not r['accepted'])
     rejected = Counter()
     standup = Path(args.standup) if args.standup else None
-    sources = collect_online(scored, standup, guard, tokenizer, eos, rejected, excluded)
-    missing = set(ONLINE_ORDER) - sources.keys()
+    annotated = Path(args.annotated) if args.annotated else None
+    reviewed_cfun = None
+    if args.reviewed_cfun:
+        decisions = list(records(Path(args.reviewed_cfun)))
+        if any(type(row['accepted']) is not bool or not row.get('reason') for row in decisions):
+            raise ValueError('Each CFunSet decision must include a boolean and a reason')
+        if len({row['source_id'] for row in decisions}) != len(decisions):
+            raise ValueError('Duplicate CFunSet review decisions')
+        reviewed_cfun = {row['source_id'] for row in decisions if row['accepted']}
+    sources = collect_online(scored, standup, annotated, reviewed_cfun, guard, tokenizer, eos, rejected, excluded)
+    missing = (set(ONLINE_ORDER) | ({'tseng'} if annotated else set())) - sources.keys()
+    capacity_online = {key: size(rows) for key, rows in sources.items()}
+    print('Online candidates', capacity_online, flush=True)
     if missing:
         raise ValueError(f'No eligible candidates for {sorted(missing)}')
+    online_fraction = cfg['mix']['online']
+    required_online = math.ceil(MIN_TOKENS * online_fraction)
+    if sum(capacity_online.values()) < required_online:
+        raise ValueError(f'Need at least {required_online} online tokens at the fixed proportions: {capacity_online}')
     support = {name: [] for name in ('stage', 'dialogue', 'general')}
     stage_archive = root/'midtrain_round4_reviewed'
     verify_manifest(stage_archive)
@@ -167,7 +217,7 @@ def prepare(args):
         support[kind].append(row)
     capacity = {k: size(v) for k, v in {**sources, **support}.items()}
     tolerance = cfg['mix_tolerance']
-    limit = min(TARGET_TOKENS, int(sum(size(v) for v in sources.values())/.25),
+    limit = min(TARGET_TOKENS, int(sum(capacity_online.values())/online_fraction),
                 int(capacity['stage']/(cfg['mix']['stage']-tolerance)),
                 *(int(capacity[k]/cfg['mix'][k]) for k in ('dialogue', 'general')))
     print('Clean candidates', capacity, 'feasible total', limit, flush=True)
@@ -175,7 +225,7 @@ def prepare(args):
         raise ValueError(f'Insufficient clean tokens at the fixed proportions: {capacity}')
     # Fill the higher-provenance and shorter sources first. CFun supplies the balance.
     selected_online = {}
-    remaining = math.floor(limit*.25)
+    remaining = math.floor(limit*online_fraction)
     for kind, pool in sources.items():
         budget = remaining if kind == 'cfun' else min(remaining, math.floor(limit*.073))
         selected_online[kind] = take_budget(pool, budget)
@@ -207,6 +257,9 @@ def prepare(args):
         'selected_online_tokens': {k: size(v) for k,v in selected_online.items()},
         'score_sha256': {f.name: sha256(f) for f in sorted(scored.glob('*-vetted.jsonl'))},
         'standup_sha256': sha256(standup) if standup else None,
+        'annotated_sha256': {f.name: sha256(f) for f in sorted(annotated.iterdir()) if f.is_file()}
+            if annotated else None,
+        'reviewed_cfun_sha256': sha256(args.reviewed_cfun) if args.reviewed_cfun else None,
         'stage_archive_manifest_sha256': sha256(stage_archive/'manifest.json'),
         'evaluation_parent_sha256': sha256(previous/'manifest.json')})
     write_json(output/'config.json', cfg)
@@ -221,8 +274,13 @@ def main():
     for key in ('processed', 'previous', 'scored', 'output', 'tokenizer', 'c3', 'chime'):
         parser.add_argument('--'+key, required=True)
     parser.add_argument('--standup', help='Normalized and screened stand-up transcript JSONL')
+    parser.add_argument('--annotated', help='Pinned Tseng corpus directory for the 15 percent online mix')
+    parser.add_argument('--reviewed-cfun', help='JSONL with individual CFunSet review decisions')
     parser.add_argument('--review-seed', type=int, default=20261207)
-    prepare(parser.parse_args())
+    args = parser.parse_args()
+    if args.annotated and not args.reviewed_cfun:
+        parser.error('--annotated requires --reviewed-cfun')
+    prepare(args)
 
 
 if __name__ == '__main__':
