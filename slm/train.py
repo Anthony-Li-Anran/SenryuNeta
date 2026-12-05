@@ -89,7 +89,8 @@ def run(args):
         write_json(out/'baseline_validation.json',baseline)
         model = add_lora(model,c)
         model.config.use_cache = False
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False})
+        if readiness.get('gradient_checkpointing', True):
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False})
         blocks = list(packed_blocks(rows(data/'train.jsonl'),c['sequence_length']))
         if sum(len(b) for b in blocks) > c['max_tokens']:
             raise ValueError('Token budget exceeded')

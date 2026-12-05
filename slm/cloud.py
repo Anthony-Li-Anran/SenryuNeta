@@ -100,7 +100,9 @@ def preflight(args):
                     raise ValueError('Benchmark prompt exceeds 1024; revise protocol before training: '+q['id'])
         model=add_lora(load_model(args.model),c)
         model.config.use_cache=False
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False})
+        checkpoint_activations = not args.no_gradient_checkpointing
+        if checkpoint_activations:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False})
         optimizer=torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],lr=c['learning_rate'])
         blocks=list(packed_blocks(rows(data/'train.jsonl'),c['sequence_length']))
         needed=20*c['accumulation_steps']
@@ -122,6 +124,10 @@ def preflight(args):
             seen+=sum(map(len,group))
             print({'smoke_step':i+1,'loss':loss,'learning_rate':learning_rate},flush=True)
         torch.cuda.synchronize();throughput=seen/(time.time()-train_start)
+        if not checkpoint_activations:
+            free, _ = torch.cuda.mem_get_info()
+            if free < 1024**3:
+                raise ValueError('Less than 1 GiB free after smoke test without activation checkpointing')
         sample=sorted(rows(data/'domain_val.jsonl'), key=lambda row: len(row['ids']), reverse=True)[:4]
         before=evaluate_documents(model,sample,c['sequence_length'],deadline)['nll']
         model.save_pretrained(out/'smoke_adapter')
@@ -156,6 +162,7 @@ def preflight(args):
         report={'status':'passed','model_path':str(Path(args.model).resolve()),
             'manifest_sha256':sha256(data/'manifest.json'),'window_started_at':w['started_at'],
             'elapsed_seconds':time.time()-started,'tokens_per_second':throughput,
+            'gradient_checkpointing':checkpoint_activations,
             'estimated_training_validation_seconds':loop_estimate,'estimated_final_eval_seconds':final_estimate,
             'reload_nll_delta':abs(before-after),'peak_memory_bytes':torch.cuda.max_memory_allocated()}
         check_deadline(deadline);write_json(out/'readiness.json',report)
@@ -171,6 +178,8 @@ def main():
     p.add_argument('--output',required=True)
     p.add_argument('--started-at',type=float,help='Actual instance boot time as Unix epoch seconds')
     p.add_argument('--window');p.add_argument('--model');p.add_argument('--data')
+    p.add_argument('--no-gradient-checkpointing', action='store_true',
+                   help='Profile training without activation recomputation')
     a=p.parse_args()
     if a.action!='start-window' and not a.window:p.error('--window required')
     if a.action=='preflight' and not (a.model and a.data):p.error('--model and --data required')
