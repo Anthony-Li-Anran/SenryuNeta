@@ -11,8 +11,10 @@ def estimate_training_seconds(config, train_tokens, throughput, validation_token
     """Include baseline validation and every scheduled/final validation pass."""
     blocks=math.ceil(train_tokens/config['sequence_length'])
     steps=math.ceil(blocks/config['accumulation_steps'])
-    evaluations=steps//config['eval_steps']+int(steps%config['eval_steps']!=0)
-    return 1.25*(train_tokens/throughput+(evaluations+1)*validation_tokens/eval_rate)
+    from .train import validation_steps
+    evaluations = len(validation_steps(config, steps))
+    return 1.25*(train_tokens*config.get('epochs', 1)/throughput
+                 +(evaluations+1)*validation_tokens/eval_rate)
 
 
 def start_window(args):

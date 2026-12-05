@@ -48,7 +48,7 @@ def evaluate_documents(model, documents, length, deadline=float('inf')):
         model.train(was_training)
 
 
-def optimize_group(model, optimizer, group, deadline=float('inf')):
+def optimize_group(model, optimizer, group, deadline=float('inf'), metrics=None):
     """Normalize by actual target tokens, including a partial final update."""
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -63,8 +63,10 @@ def optimize_group(model, optimizer, group, deadline=float('inf')):
             raise ValueError('Non-finite training loss')
         (loss*((len(ids)-1)/tokens)).backward()
         total += float(loss.detach())*(len(ids)-1)
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
     optimizer.step()
+    if metrics is not None:
+        metrics['gradient_norm'] = float(norm)
     return total/tokens
 
 

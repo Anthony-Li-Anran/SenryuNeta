@@ -1,5 +1,6 @@
 """One final, locked test evaluation of the validation-selected adapter."""
 import argparse
+import csv
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -132,6 +133,26 @@ def run(args):
             left, right = b['benchmarks']['chime'], a['benchmarks']['chime']
             diagnostics['chime_accuracy'] = {'base': left['accuracy'], 'adapted': right['accuracy'],
                                             'change_ci95': benchmark_interval(left, right, 'accuracy', c['seed'])}
+        with (out/'comparison.csv').open('w', encoding='utf-8', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['dataset', 'metric', 'base', 'adapted', 'adapted_minus_base',
+                             'relative_change_ci95_low', 'relative_change_ci95_high',
+                             'absolute_change_ci95_low', 'absolute_change_ci95_high'])
+            loss_intervals = {'domain': [-ci[1], -ci[0]], 'general': general_ci}
+            if 'stage' in docs:
+                lo, hi = diagnostics['stage_improvement_ci95']
+                loss_intervals['stage'] = [-hi, -lo]
+            for split in names:
+                for metric in ('nll', 'ppl'):
+                    left, right = b['nll'][split][metric], a['nll'][split][metric]
+                    bounds = loss_intervals[split] if metric == 'nll' else ['', '']
+                    writer.writerow([split, metric, left, right, right-left, *bounds, '', ''])
+            for dataset, metric in [('cmmlu','accuracy'), ('humorwb','macro_f1'), ('chime','accuracy')]:
+                if dataset in bench:
+                    left, right = b['benchmarks'][dataset][metric], a['benchmarks'][dataset][metric]
+                    bounds = (intervals[dataset] if dataset in intervals
+                              else diagnostics['chime_accuracy']['change_ci95'])
+                    writer.writerow([dataset, metric, left, right, right-left, '', '', *bounds])
         write_json(out/'acceptance.json',{'status':'passed' if all(checks.values()) else 'not_passed',
             'domain_improvement':r,'general_degradation':g,'domain_improvement_ci95':ci,
             'general_degradation_ci95':general_ci,'checks':checks,
